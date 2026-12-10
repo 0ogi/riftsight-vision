@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Starter recognizer training recipe for Flesh and Blood (`fab`).
+# Uses `catalog.json` with `identity = "printing"` so Red/Yellow/Blue pitch variants
+# are trained as distinct identities while reprints of the same pitch share an identity.
+#
+#     cardvision train-recognizer --config games/fab/train-recognizer.toml --out runs/fab-recognizer
+
+seed = 1337
+data_seed = 1337
+epochs = 34
+batch = 256
+workers = 8
+contract = "full128"
+
+[model]
+init = "imagenet"
+dim = 128
+
+[optimizer]
+lr = 3e-4
+weight_decay = 1e-4
+warmup_epochs = 3
+
+[loss]
+arcface_scale = 32.0
+arcface_margin = 0.2
+arcface_weight = 1.0
+contrastive_temperature = 0.07
+contrastive_weight = 0.5
+negative_weight = 1.0
+negative_margin = 0.55
+back_weight = 4.0
+back_margin = 0.50
+back_labels = ["back"]
+bank_refresh_steps = 50
+
+[data]
+catalog = "catalog.json"
+art = "../../local/fab/art"
+manifests = ["../../data/fab-train.manifest.jsonl"]
+sources = "sources.json"
+frames = "../../local/fab/frames"
+composites = "../../local/fab/composites"
+textures = "../../local/textures"
+roles = ["train"]
+margin = 0.4
+
+[background_patches]
+count = 256
+size = 320
+texture_share = 0.5
+
+[validation]
+group_share = 0.10
+unseen_cards = []
+unseen_count = 400
+every = 5
+at_start = true
+log_unseen_every_epoch = true

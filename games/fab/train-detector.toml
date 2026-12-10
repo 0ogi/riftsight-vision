@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Starter detector training recipe for Flesh and Blood (`fab`).
+# Adapted from `games/riftbound/train-detector.toml` for public/composite training.
+# Paths are resolved relative to the directory the command is run from.
+
+seed = 1337
+steps = 500
+batch_size = 16
+store_width = 704
+
+[streams.real]
+manifest = "data/fab-train.manifest.jsonl"
+frames = "frames/fab"
+roles = ["train"]
+trained_on = false
+sources = "games/fab/sources.json"
+aspect_range = [0.55, 0.90]
+
+[streams.composites]
+folder = "composites/fab-train"
+
+[streams.negatives]
+folder = "negatives"
+
+[mix]
+primary = [
+    { stream = "real", tiles = 6 },
+    { stream = "negatives", tiles = 3 },
+    { stream = "composites", tiles = 7 },
+]
+mosaic_extra = [
+    { stream = "real", share = 0.35 },
+    { stream = "composites", share = 0.45 },
+    { stream = "negatives", share = 0.20 },
+]
+
+[augment]
+mosaic = 0.5
+degrees = 10.0
+translate = 0.1
+scale = [0.5, 1.5]
+shear = 2.0
+flip = 0.5
+no_augment_share = 0.10
+max_targets = 200
+max_ignore = 480
+
+[optimizer]
+lr = 0.001
+momentum = 0.9
+weight_decay = 0.0005
+warmup_steps = 30
+final_lr_ratio = 0.05
+ema_decay = 0.9998
+
+[loss]
+ignore_overlap = 0.5
+
+[loader]
+workers = 8
+threads = 8
