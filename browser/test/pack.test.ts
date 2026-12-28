@@ -403,7 +403,7 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     });
     expect(browserCorsOk.ok).toBe(true);
 
-    // Browser CORS response with an explicit non-wildcard ACAO is rejected.
+    // Browser CORS response with an explicit non-wildcard ACAO is rejected when it does not match location.origin.
     const wrongOrigin = await fetchVerifiedPackBytes("https://cdn.example.com/bank.bin", "bank", {
       maxBytes: PACK_LIMITS.bankBytes,
       requireCorsWildcard: true,
@@ -412,6 +412,74 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     });
     expect(wrongOrigin.ok).toBe(false);
     if (!wrongOrigin.ok) expect(wrongOrigin.issue.code).toBe("CORS_MISSING");
+
+    // Hugging Face git-tracked JSON echoes the request Origin header; accept exact match with location.origin.
+    const prevLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+    try {
+      for (const origin of ["https://tabletop.cv", "chrome-extension://abcdefghijklmnopabcdefghijklmnop"]) {
+        Object.defineProperty(globalThis, "location", {
+          configurable: true,
+          value: { origin },
+        });
+        const echoedOk = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/tabletopcv-pack.json", "manifest", {
+          maxBytes: PACK_LIMITS.manifestBytes,
+          expectedBytes: payload.byteLength,
+          expectedSha256: sha,
+          requireCorsWildcard: true,
+          fetchFn: async () =>
+            makeResp("https://huggingface.co/api/resolve-cache/models/example/tabletopcv-pack.json", [payload], {
+              "access-control-allow-origin": origin,
+            }, "cors"),
+        });
+        expect(echoedOk.ok, origin).toBe(true);
+
+        const echoedMismatch = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/tabletopcv-pack.json", "manifest", {
+          maxBytes: PACK_LIMITS.manifestBytes,
+          requireCorsWildcard: true,
+          fetchFn: async () =>
+            makeResp("https://huggingface.co/api/resolve-cache/models/example/tabletopcv-pack.json", [payload], {
+              "access-control-allow-origin": "https://evil.example",
+            }, "cors"),
+        });
+        expect(echoedMismatch.ok, `mismatch for ${origin}`).toBe(false);
+        if (!echoedMismatch.ok) expect(echoedMismatch.issue.code).toBe("CORS_MISSING");
+      }
+
+      // Opaque "null" page origin never permits ACAO: null.
+      Object.defineProperty(globalThis, "location", {
+        configurable: true,
+        value: { origin: "null" },
+      });
+      const nullOrigin = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/tabletopcv-pack.json", "manifest", {
+        maxBytes: PACK_LIMITS.manifestBytes,
+        requireCorsWildcard: true,
+        fetchFn: async () =>
+          makeResp("https://huggingface.co/api/resolve-cache/models/example/tabletopcv-pack.json", [payload], {
+            "access-control-allow-origin": "null",
+          }, "cors"),
+      });
+      expect(nullOrigin.ok).toBe(false);
+      if (!nullOrigin.ok) expect(nullOrigin.issue.code).toBe("CORS_MISSING");
+
+      // Echoed origin requires resp.type === "cors"; non-CORS ("default"/"basic") is rejected.
+      Object.defineProperty(globalThis, "location", {
+        configurable: true,
+        value: { origin: "https://tabletop.cv" },
+      });
+      const nonCorsEcho = await fetchVerifiedPackBytes("https://huggingface.co/example/p/resolve/main/tabletopcv-pack.json", "manifest", {
+        maxBytes: PACK_LIMITS.manifestBytes,
+        requireCorsWildcard: true,
+        fetchFn: async () =>
+          makeResp("https://huggingface.co/api/resolve-cache/models/example/tabletopcv-pack.json", [payload], {
+            "access-control-allow-origin": "https://tabletop.cv",
+          }, "default"),
+      });
+      expect(nonCorsEcho.ok).toBe(false);
+      if (!nonCorsEcho.ok) expect(nonCorsEcho.issue.code).toBe("CORS_MISSING");
+    } finally {
+      if (prevLocation) Object.defineProperty(globalThis, "location", prevLocation);
+      else Reflect.deleteProperty(globalThis, "location");
+    }
 
     // Opaque responses (even with status 0) are rejected with CORS_MISSING.
     const opaqueResp = Object.assign(new Response(null, { status: 200 }), {});
@@ -451,6 +519,41 @@ describe("Binary parser pre-allocation hardening & fetchVerifiedPackBytes", () =
     });
     expect(big.ok).toBe(false);
     if (!big.ok) expect(big.issue.code).toBe("BYTE_CAP_EXCEEDED");
+  });
+  it("validates top-level card.externalIds and rejects hostile keys, values, XSS, and excess entries", async () => {
+    const enc = new TextEncoder();
+    const checkCatalog = async (externalIds: unknown) => {
+      const card = { id: "CARD-1", name: "Card One", art: null, printingOf: null, externalIds };
+      const bytes = enc.encode(JSON.stringify({ game: "ext-test", locale: "en", cards: [card] }));
+      const sha256 = sha256HexSync(bytes);
+      return validatePackCatalog(bytes, { path: "catalog.json", sha256, bytes: bytes.byteLength, cardCount: 1 });
+    };
+
+    const good = await checkCatalog({ scryfallId: "abc-123", oracleId: "def-456", tcgplayerId: "9981" });
+    expect(good.issues).toEqual([]);
+    expect(good.cardIds).toEqual(["CARD-1"]);
+
+    const hostileCases: Array<[string, unknown]> = [
+      ["xss-value", { scryfallId: "<script>alert(1)</script>" }],
+      ["js-uri-value", { scryfallId: "javascript:alert(1)" }],
+      ["constructor-key", JSON.parse('{"constructor":"x"}')],
+      ["proto-key", JSON.parse('{"__proto__":"x"}')],
+      ["prototype-key", JSON.parse('{"prototype":"x"}')],
+      ["bad-key-format", { "bad key": "val" }],
+      ["too-many-keys", Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, "v"]))],
+      ["control-char", { scryfallId: "abc\u0007def" }],
+      ["bidi-char", { scryfallId: "abc\u202edef" }],
+      ["whitespace-padded", { scryfallId: " abc " }],
+      ["empty-val", { scryfallId: "" }],
+      ["too-long-val", { scryfallId: "x".repeat(129) }],
+      ["non-string-val", { scryfallId: 12345 }],
+      ["array", ["abc"]],
+    ];
+    for (const [label, payload] of hostileCases) {
+      const res = await checkCatalog(payload);
+      expect(res.issues.length, `expected rejection for ${label}`).toBeGreaterThan(0);
+      expect(res.cardIds, `expected null cardIds for ${label}`).toBeNull();
+    }
   });
 });
 

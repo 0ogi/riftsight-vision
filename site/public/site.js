@@ -814,8 +814,130 @@ function initWalkthroughVideos() {
   }
 }
 
+// Centralized Community Packs directory (pinned to immutable Hugging Face commit SHAs).
+const TABLETOPCV_EXTENSION_ID = "";
+const EXT_ID_RE = /^[a-p]{32}$/;
+const HF_PACKS_BASE = "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/5d867e20c7a558fcc2c1e763e8e60aedb70f369f";
+
+const PACK_DIRECTORY = {
+  toy: {
+    id: "toy-game",
+    name: "Toy Card Game",
+    cards: 20,
+    index: "Vector index",
+    url: "https://tabletop.cv/packs/toy/tabletopcv-pack.json",
+  },
+  riftbound: {
+    id: "riftbound",
+    name: "Riftbound",
+    cards: 1443,
+    index: "Vector index + spatial",
+    url: `${HF_PACKS_BASE}/riftbound-pack.json`,
+  },
+  onepiece: {
+    id: "onepiece",
+    name: "One Piece",
+    cards: 4995,
+    index: "Vector index + spatial",
+    url: `${HF_PACKS_BASE}/onepiece-pack.json`,
+  },
+  yugioh: {
+    id: "yugioh",
+    name: "Yu-Gi-Oh!",
+    cards: 14606,
+    index: "Vector index",
+    url: `${HF_PACKS_BASE}/yugioh-pack.json`,
+  },
+};
+
+function resolveExtensionId() {
+  if (EXT_ID_RE.test(TABLETOPCV_EXTENSION_ID)) return TABLETOPCV_EXTENSION_ID;
+  // Local unpacked QA override only: in-memory, never persisted, localhost/127.0.0.1 only.
+  try {
+    const host = window.location.hostname;
+    if (host !== "localhost" && host !== "127.0.0.1") return "";
+    const params = new URLSearchParams(window.location.search);
+    const paramId = params.get("extId")?.trim() ?? "";
+    return EXT_ID_RE.test(paramId) ? paramId : "";
+  } catch {
+    return "";
+  }
+}
+
+function sendInstallPackMessage(extId, url) {
+  return new Promise((resolve) => {
+    const runtime = globalThis.chrome?.runtime;
+    if (!extId || !runtime || typeof runtime.sendMessage !== "function") {
+      resolve({ ok: false, reason: "missing" });
+      return;
+    }
+    try {
+      runtime.sendMessage(extId, { type: "install-pack", url }, (response) => {
+        const lastError = runtime.lastError;
+        if (lastError) {
+          resolve({ ok: false, reason: lastError.message || "unavailable" });
+          return;
+        }
+        if (response?.ok === true) {
+          resolve({ ok: true, response });
+          return;
+        }
+        resolve({ ok: false, reason: "rejected" });
+      });
+    } catch {
+      resolve({ ok: false, reason: "exception" });
+    }
+  });
+}
+
+function initPackDirectory() {
+  const buttons = document.querySelectorAll(".pack-install-btn[data-pack-key]");
+  if (buttons.length === 0) return;
+
+  for (const btn of buttons) {
+    const key = btn.getAttribute("data-pack-key");
+    if (!key || !Object.hasOwn(PACK_DIRECTORY, key)) continue;
+    const entry = PACK_DIRECTORY[key];
+
+    btn.addEventListener("click", async () => {
+      const card = btn.closest(".pack-card");
+      const status = card?.querySelector(".pack-status");
+      const extId = resolveExtensionId();
+
+      if (extId) {
+        const res = await sendInstallPackMessage(extId, entry.url);
+        if (res.ok) {
+          if (status instanceof HTMLElement) {
+            status.textContent = `Sent ${entry.name} to TabletopCV. Confirm the origin prompt in the extension.`;
+            status.dataset.tone = "ready";
+            status.hidden = false;
+          }
+          return;
+        }
+      }
+
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(entry.url);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+
+      if (status instanceof HTMLElement) {
+        status.textContent = copied
+          ? "Copied pack URL. Open TabletopCV Pack Manager, choose Add Pack by HTTPS URL, or install the Chrome extension when live."
+          : `Pack URL: ${entry.url}`;
+        status.dataset.tone = copied ? "info" : "warn";
+        status.hidden = false;
+      }
+    });
+  }
+}
+
 initThemeToggle();
 initCommunityShowcase();
+initPackDirectory();
 void initHeroStage();
 initPathTabs();
 initCopyButtons();
