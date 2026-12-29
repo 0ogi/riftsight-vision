@@ -9,6 +9,588 @@ break the public surface; this file names each break and how to migrate.
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-28
+
+Adds the zero-extra-dependency local HTTP & OpenAPI 3.1 server (`tabletopcv serve` + `Dockerfile`),
+optional top-level `externalIds` across catalogs, importers (Scryfall, YGOProDeck, CSV), and
+Python/TypeScript Pack v1 validators, browser-side `CVBANK` v1 writing and lazy Pack v1 `.zip`
+packaging in `@tabletopcv/core`, native JSPI ONNX Runtime builds (`--runtime jspi`), `--spatial`
+calibration, Hugging Face echoed-Origin CORS and `*.hf.co` redirect consent hardening across CLI,
+browser, and Chrome Mode A, and the <https://tabletop.cv/studio/> client-side WebGPU studio +
+1-click `/packs/` Community Packs directory. Pinned universal `v0.20.0` weights remain unchanged.
+
+**Changes that may need action:** None. This is an additive minor release; existing catalogs,
+Game Packs, and `v0.20.0` weights remain fully compatible.
+
+### Added
+
+- **Local HTTP & OpenAPI 3.1 server (`tabletopcv serve`, `cardvision/serve/`, `Dockerfile`, `docs/serve.md`):**
+  - Added a zero-extra-dependency stdlib `ThreadingHTTPServer` subcommand (`tabletopcv serve`) exposing `GET /v1/health`, `GET /v1/games`, `GET /openapi.json`, `POST /v1/recognize` (JSON base64 or raw JPEG/PNG/WebP with optional `deckPrior` and `topK`), and `POST /v1/timeline` (video upload returning debounced card appearances and YouTube chapter timestamps). Supports multi-game `--pack` and `--release` slots sharing `--weights` ONNX sessions, default `127.0.0.1:8787` binding, strict HTTP/1.1 framing and payload caps (`32 MiB` image / `128 MiB` video / `64 MP` image pixels), optional `--cors-origin`, and a non-root `Dockerfile`.
+- **Optional `externalIds` across catalogs, importers, and Pack v1 (`cardvision/core/catalog.py`, `cardvision/import_catalog/`, `cardvision/pack/schema.py`, `browser/src/release.ts`, `browser/src/pack.ts`):**
+  - Added optional top-level `externalIds` (`dict[str, str]`, up to 16 keys, ASCII key validation blocking JS prototype keys, control/bidi and Pack v1 XSS checks) across Python and TypeScript with 100% parity, backwards-compatible with existing catalogs.
+  - Added automatic `externalIds` extraction in `tabletopcv import-catalog` for Scryfall JSON (`scryfallId`, `oracleId`, `tcgplayerId`, `cardmarketId`, `mtgoId`, `arenaId`), YGOProDeck JSON (`ygoprodeckId`), CSV/TSV columns (`scryfall_id`, `tcgplayer_id`, `ygoprodeck_id`, `decklog_id`, `external_id_<key>`), and JSON objects, with `externalIds` passed through in `POST /v1/recognize` and `POST /v1/timeline`.
+- **Browser-side bank writer & Pack v1 `.zip` builder (`@tabletopcv/core` `browser/src/bank-writer.ts`):**
+  - Exported `encodeBankBinary` (bit-compatible `CVBANK` v1 writer with exact IEEE 754 binary16 rounding), deterministic zero-dependency STORE-only `buildZipBytes`, and lazy batch-streaming `buildBrowserPack` reusing `Embedder` (`universal_dinov2_s_spatial.onnx`, `dim=256`, `1.0` cosine parity against Python `onnxruntime`).
+- **TabletopCV Studio (`https://tabletop.cv/studio/`) and 1-click Community Packs directory (`https://tabletop.cv/packs/`):**
+  - Launched client-side WebGPU/WASM TabletopCV Studio with **Analyze** mode (drag-and-drop photo/MP4, `Cmd+V` screenshot paste, live webcam via `/studio/`-scoped `Permissions-Policy: camera=(self)`, rotated 4-corner hover quads, live `CardAppearanceScanner` timeline, Copy YouTube Chapters, formula-safe CSV export) and **Build a Game Pack** mode (drop a folder of card images with optional CSV/Scryfall mapping to build, test, and download a verified Pack v1 `.zip` locally without a terminal).
+  - Added 1-click Community Packs cards on `/packs/` for Toy Card Game, Riftbound, One Piece, and Yu-Gi-Oh! pinned to immutable Hugging Face `namesOnly` Pack v1 manifests (`externally_connectable` handoff with clipboard fallback), plus native `/docs/` compilation with search and CSP-pure Mermaid lightboxes, `/privacy/`, a `v0.20.0` 3-game `/demo/` switcher with warm worker caching, and Scryframe + Discord links.
+- **Native JSPI ONNX Runtime build (`browser/scripts/build.mjs` `--runtime jspi`, `--also-wasm`) and `--spatial` calibration (`cardvision/calibrate/`):**
+  - Added `--runtime jspi` (`ort-wasm-simd-threaded.jspi.{mjs,wasm}`) and `--also-wasm` vendoring in the browser build, and added `--spatial` stage support to `tabletopcv calibrate`.
+- **Real-weights verification & Push Host v2 parity (`browser/`, `extension/`):**
+  - Added Push Host v2 hover-spec parity (`status()`, `playing-names-each` E2E check), real-weights verification harnesses (`verify:real`), and asymmetric TCG Toy Game card faces for universal detector parity.
+
+### Changed
+
+- **Chrome Mode A (`extension/`) zero-CLI pack discovery UX (`popup.ts`, `manager.ts`, `docs/cws-reviewer-notes.md`):**
+  - Popup leads with **Browse Game Packs** (`https://tabletop.cv/packs/`) when zero user packs are installed and with the active-tab pack picker once 1+ user packs are installed. Pack Manager adds top **Browse Community Packs** and **Build a Pack in Browser (No CLI)** actions, positions the Consent Card above the fold, and keeps **Test on Toy Table** cleanly accessible in the header.
+
+### Fixed
+
+- **Hugging Face CORS & redirect verification across CLI, browser, and extension (`cardvision/pack/verify.py`, `browser/src/pack.ts`, `extension/` `pack-verify.ts` & `manager.ts`):**
+  - `tabletopcv pack verify` now sends a synthetic probe `Origin` header and accepts `Access-Control-Allow-Origin: *` or an exact echo of the probe origin (supporting Hugging Face git-tracked JSON files while rejecting closed origins), adds `--fetch-remote` for staged remote manifests, and checks symlinks and byte caps before resolving local manifests.
+  - `fetchVerifiedPackBytes` accepts Fetch-spec filtered CORS responses and echoed caller origins on `resp.type === "cors"` fetches.
+  - Mode A extension discloses `*.hf.co` file CDN redirects upfront when `https://huggingface.co` is approved, scopes `*.hf.co` coverage strictly to redirects originating from `https://huggingface.co`, drops removed origins cleanly when confirming an update Consent Card, and disables Cancel during in-flight downloads.
+- **Browser hover quad & spatial range fixes (`browser/src/`):**
+  - Snapped near-upright quad outlines cleanly, marked stale reading holds as provisional, fixed rotated hover quad hit-testing, and handled extension-scheme sliced HTTP 200 responses in `LazyRangeSpatialIndex`.
+
+## [0.22.0] - 2026-12-26
+
+Introduces the portable **Game Pack v1** (`tabletopcv-pack.json`) format, CLI (`pack build` /
+`pack verify`), and Python/TypeScript parity validators; ships the zero-bundled-IP **TabletopCV
+Chrome Extension (Mode A v0.1)** (`extension/`) on the pinned universal `v0.20.0` weights;
+upgrades Layer-2 `BoardGraph` with `Hyb_Pow3` continuous quality-weighted temporal pooling,
+ambiguity-gated priors, and a `0.06` combined prior boost ceiling (`5–8×` fewer static-glare
+wrong-locks across 3 games); adds stateless `recognizeImage()` and `CardAppearanceScanner` /
+binary-parser hardening in `@tabletopcv/core`; and launches the <https://tabletop.cv> showcase
+site, hosted `/demo/` & `/inspect/`, adaptive dark mode, and `/packs/` directory page.
+
+**Changes that may need action:** `tabletopcv --version` now prints `tabletopcv 0.22.0` (updated
+CLI `prog` from `cardvision`; both console scripts remain installed). `BoardGraph`'s default
+`max_total_prior_boost` / `maxTotalPriorBoost` tightened from `0.08` to `0.06` and now accounts
+for upstream `allowlistMode="boost"` deltas.
+
+### Added
+
+- **TabletopCV Chrome Extension (Mode A v0.1 BYO-pack, `extension/`, `.github/workflows/extension.yml`):**
+  - Added the zero-bundled-publisher-IP MV3 Chrome extension (`extension/manifest.template.json`: `permissions: ["storage"]` only, `host_permissions` scoped to `youtube.com` and `twitch.tv`, `externally_connectable` pinned to `https://tabletop.cv/*`), capability-routing pinned universal `v0.20.0` weights (`yolox_s` on WebGPU, `yolox_nano` on CPU WASM / GPU-loss fallback) inside a hidden extension-origin `compute.html` iframe via nonce-bound `MessagePort` `ImageBitmap` transfers.
+  - Added an ephemeral zero-API Web Worker pack parser (`parse-worker.ts`, 15 s watchdog) backed by `@tabletopcv/core` Pack v1 validators, a full-tab Pack Manager (`manager.html`) supporting local folder import and verified HTTPS pack URLs with origin consent cards and atomic IndexedDB storage (`db.ts`), strict `namesOnly` / `textContent`-only hover UI (`view.html`, `popup.html`, `toy-table.html`), build-time `@resvg/resvg-wasm` icon rasterization, and path-filtered CI (`extension/README.md`, `docs/cws-reviewer-notes.md`).
+- **Portable Game Pack v1 standard (`tabletopcv-pack.json`), CLI, and Python/TS parity validators (`cardvision/pack/`, `browser/src/pack.ts`, `docs/pack-spec.md`):**
+  - Added the flat, self-contained `tabletopcv-pack.json` v1 specification (`docs/pack-spec.md`) and Draft 2020-12 JSON Schema (`cardvision/pack/pack_schema.json`) with multi-model `banks[]` keyed by `modelProfile`, bounded `acceptTau`/`acceptDelta`, `art: { mode: "namesOnly" }`, plain-substring `streamMatchers` (no RegEx), strict local-vs-HTTPS mode separation, and zero `.onnx` assets.
+  - Added `tabletopcv pack build` (local or `--base-url` hosted packs without copying `.onnx` weights) and `tabletopcv pack verify` (local folder or live HTTPS URL checking HTTPS-only redirects, `Access-Control-Allow-Origin: *`, streaming decoded byte caps [`manifest <= 256 KiB`, `catalog <= 15 MiB`, `bank <= 50 MiB`, `spatial <= 40 MiB`], SHA-256 hashes, and binary headers), and updated `tabletopcv try` to emit a verified local `release/tabletopcv-pack.json`.
+  - Exported matching Pack v1 validators from `@tabletopcv/core` (`validatePackManifest`, `selectPackBank`, `matchStreamTitle`, `packOrigins`, `validatePackCatalog`, `validatePackBankBytes`, `validatePackSpatialBytes`, `fetchVerifiedPackBytes`) verified against 3 valid and 38 hostile shared fixtures (`tests/fixtures/packs/cases.json`) with identical error codes across Python and TypeScript.
+- **Stateless `recognizeImage()` SDK helper (`@tabletopcv/core` `browser/src/load.ts`):**
+  - Added `recognizeImage(loaded, source, opts?)` returning canonical `FrameEvidenceV1` (`tracks: []`, zero temporal state) for single-image recognition in browsers, workers, and Node.
+- **`BoardGraph` `Hyb_Pow3` temporal pooling, auto crop quality, ambiguity-gated priors, and narrow archetype priors (`cardvision/infer/board_graph.py`, `browser/src/board-graph.ts`):**
+  - Replaced `max()` consensus locking with continuous `q^3` (`Hyb_Pow3`, `pool_quality_power=3.0`) quality-weighted top-20 cosine pooling, auto-computed `32×32` crop quality (`glare_frac`, Laplacian `sharpness`, `p90 - p10` `haze_contrast`), and clean-frame fast-lock gating (`fast_lock_max_glare=0.03`, `fast_lock_min_sharpness=0.55`, `fast_lock_min_haze=0.35`) — delivering `5–8×` fewer static-glare wrong-locks across 3 games (`n=180` glare tracks: Riftbound OOB faces `20.0% → 1.7%` [12× drop, overall `50.6% → 25.0%`], One Piece `40.0% → 2.2%` [18× drop, `0.0%` OOB], Yu-Gi-Oh! 14.6k `42.2% → 5.6%` [7.6× drop]).
+  - Added ambiguity-gated soft priors (`prior_ambiguity_gated=True`, `min_raw_sim_for_lock=0.54`) and opt-in narrow-tag auto-archetype priors (`set_archetype_catalog` / `setArchetypeCatalog` / `ArchetypeCatalogOptions`) that ignore broad tags (`> 2%` of bank) and seed only from clean unboosted locks.
+- **`https://tabletop.cv/packs/` Game Packs directory page (`site/public/packs/`, `site/build.mjs`):**
+  - Added `/packs/` in the same Palette #1 Warm Paper + Dark Mode design system introducing `tabletopcv-pack.json` v1, the 1-command `tabletopcv pack build` / `pack verify` workflow, the synthetic **Toy Game** starter pack, and an open call for founding community TCG pack maintainers (via GitHub or the support address).
+- **Site polish, adaptive dark mode, and opt-in community showcase scaffolding (`site/`):**
+  - Alternated subtle Holo Violet + Rose radial washes and solid raised surfaces across `/` sections, removed the divider line directly under the hero stage, top-aligned proof ledger rows without row underlines, switched the site contact address to the support address, and added a data-driven opt-in community projects slot (`COMMUNITY_PROJECTS`) with a quiet invite line.
+  - Added CSP-safe light/dark mode (`color-scheme: light dark`, synchronous `/theme-init.js`, and header Sun/Moon toggle synced via `localStorage` and cross-tab `storage` events with zero inline `<script>` tags).
+- **TabletopCV brand system (Holo Violet + Rose), `og-image.png`, self-hosted variable fonts, and `--media` deploy pipeline (`site/`, `.github/banner.svg`, `browser/demo/`, `labeler/`):**
+  - Replaced legacy `.github/banner.svg` with TabletopCV's Apache-2.0 vector banner in the brand palette (`#F7F4FA` Warm Paper, `#0E0D14` dark stage, `#C4B5FD` Lock Violet, `#FF6B9D` Hold Rose, `#5CE1E6` Rotated Cyan) and documented shared tokens in `site/tokens.json` and `site/public/brand.css`.
+  - Bundled self-hosted Latin variable `.woff2` fonts (`Bricolage Grotesque`, `Inter`, `Martian Mono`) at build time into `site/dist/fonts/` with SIL OFL 1.1 notices in `site/dist/notices.txt`, plus build-time `site/dist/favicon.svg` and `1200×630` `site/dist/og-image.png` rendered via `@resvg/resvg-wasm` (zero binary assets committed to git).
+  - Redesigned `/` with the centered Lock-on hero, right-rail paper pop-out card, visible `Built on TabletopCV` strip, plain-English proof ledger, and optional `--media <dir>` deploy-time injection for real match stills, card art thumbnails, and the `0:54` Hero Reel.
+  - Unified `/demo/`, `/inspect/`, and `labeler/theme.css` on the brand palette's dark camera stage tokens (retiring legacy `#7c3aed` purple glow), added `2.2×` dark casing + heavy top edge + white outer selection ring in `browser/demo/inspect.ts`, and ordered real `One Piece` models first on `tabletop.cv/demo/`.
+- **TabletopCV showcase site & hosted Cloudflare Workers demo (`site/`):**
+  - Added Cloudflare Workers Static Assets project (`site/wrangler.jsonc`, `site/worker/index.ts`, `site/build.mjs`, `site/README.md`) serving the showcase landing page (`site/public/`), hosted `/demo/` (via `browser/scripts/pages.mjs`), and hosted `/inspect/`.
+  - Streams `onnxruntime-web`'s `26.51 MiB` `ort-wasm-simd-threaded.jsep.wasm` sequentially from `<14 MiB` static chunks (`/_chunks/manifest.json`) via `TransformStream` to stay strictly under Cloudflare Workers Static Assets' 25 MiB per-asset limit without an external CDN or extra bucket, enforces `301` redirects from secondary domains (`www.tabletop.cv`, `tabletopcv.com`, `www.tabletopcv.com`) to `https://tabletop.cv`, and sets route-scoped CSP and security headers.
+  - Added unit and end-to-end build/streaming verification tests in `browser/test/site-worker.test.ts`.
+- **Hosted `/inspect/` presets & local spatial auto-attach (`browser/demo/inspect.ts`):**
+  - Automatically attaches local `spatial.json` + `spatial.bin` when opening a `tabletopcv try` release folder in the inspector, adds a clear WebAssembly CPU fallback status note when WebGPU is unavailable, and supports opt-in hosted quick-load presets via `<meta name="tabletopcv-inspect-presets">`.
+
+### Changed
+
+- **CLI help program name (`cardvision/cli.py`):** updated `argparse` `prog` to `"tabletopcv"` (`tabletopcv --version` prints `tabletopcv <version>`, aligned across `docs/quickstart.md`, `playbooks/setup.md`, and quickstart checks).
+
+### Fixed
+
+- **`BoardGraph` combined prior boost ceiling (`cardvision/infer/board_graph.py`, `browser/src/board-graph.ts`):** tracked upstream `allowlistMode="boost"` deltas on `BoardCandidate` (`prior_boost` / `priorBoost`), tightened default `max_total_prior_boost` / `maxTotalPriorBoost` from `0.08` to `0.06`, and evaluated `min_raw_sim_for_lock` (`0.54`) and ambiguity gating against true unboosted similarity so upstream allowlist and `BoardGraph` priors can never double-stack past `0.06` or override a cleanly-accepted off-list card.
+- **`CardAppearanceScanner` static-frame & box-retention fixes (`browser/src/scanner.ts`, `cardvision/infer/scanner.py`):** clamped `maxBoxesPerAppearance >= 3`, re-verified pending sightings on static frames instead of skipping them, and cleared stale post-miss timestamps so missed cards cannot stretch `tLastSec`.
+- **Binary bank and spatial parser pre-allocation hardening (`browser/src/bank.ts`, `cardvision/core/bank_binary.py`, `browser/src/spatial/index.ts`, `cardvision/spatial/index.py`):** added matching header-length, dimension, card-count, grid, channel, stride, and total-byte bounds checks before allocating buffers.
+- **Site copy button Invoker Command listener (`site/public/site.js`):** attached the native `command` listener in the capture phase (`true`) since `CommandEvent` does not bubble.
+- **Spatial settings in the wrong place are no longer ignored in silence:** a `spatial.json` with an
+  unknown key, or with its settings outside `candidates`, `match`, `fusion` and `gate`, ran on the
+  defaults and said nothing. `cardvision cdn publish-release --spatial` now
+  refuses such a file and names the key. Loading one, in Python or with `loadSpatial` in the
+  browser, still works as before but warns, so releases that are already live keep their spatial
+  stage. New: `cardvision.spatial.spatial_config_problems` for publishers with their own tool.
+- **A `spatial.json` that names another `spatial.bin` is refused at publish:** when its
+  `index.sha256` or `index.bytes` does not match the file that ships with it,
+  `cardvision cdn publish-release --spatial` now stops before any upload. It used to publish, and a
+  loader that checks the hash then refused the index.
+
+## [0.21.0] - 2026-12-26
+
+First **TabletopCV** release (`ryangswe/tabletopcv`, PyPI `tabletopcv`, npm `@tabletopcv/core`,
+<https://tabletop.cv>): upgrades `fetch-weights` / `try` / `next` defaults from the legacy `v0.1.0`
+Riftbound bundle to the universal zero-shot `v0.20.0` weights (`universal_dinov2_s_spatial.onnx` +
+4-corner quad YOLOX), adds three CI-typechecked `@tabletopcv/core` starter recipes under
+`examples/`, and lands remote spatial settings SHA-256 pinning plus consecutive post-`preparing`
+refusal tracking.
+
+**Changes that may need action:** The PyPI distribution is now `tabletopcv` (installing both
+`tabletopcv` and `cardvision` commands; `import cardvision` stays unchanged), and the standalone
+npm package is now `@tabletopcv/core` (replacing `@cardvision/core`). `fetch-weights` now downloads
+the universal `v0.20.0` weights by default (~33.4 MB, 4 files); pass `--release v0.1.0` to fetch
+the legacy Riftbound bundle.
+
+### Added
+
+- **Three copy-pasteable `@tabletopcv/core` starter recipes (`examples/`):**
+  - `examples/web-hover/` — interactive hover overlay on `<video>` using `loadRelease`, `loadSpatial`, `captureFrame`, `analyzeFrame`, `hoverAt`, and split `{ mjs, wasm }` `wasmPaths`.
+  - `examples/broadcast-scanner/` — live OBS / co-stream card feed using `CardAppearanceScanner`, `allowlistMode: "boost"`, `excludeRects`, and suppression callbacks.
+  - `examples/vod-timeline/` — match VOD timeline JSON export using `toFrameEvidence` (`FrameEvidenceV1`) and `@tabletopcv/core/experimental` `BoardGraph` with `recordHistory: true` bidirectional backfill.
+  - Strict consumer `tsc --noEmit` verification of all three starter recipes wired into `browser/test/pack-core.test.ts`.
+- **Universal `v0.20.0` front-door defaults (`cardvision fetch-weights`, `cardvision try`, `cardvision next`):**
+  - Upgraded `cardvision/release_assets.py` and `cardvision fetch-weights` defaults from the legacy `v0.1.0` Riftbound bundle to the universal zero-shot `v0.20.0` weights (`universal_dinov2_s_spatial.onnx`, `yolox_s_quad_v3_960x544-int8w.onnx`, `yolox_nano_quad_v3_640x384-fp16w.onnx`, `SHA256SUMS`; ~33.4 MB), preserving `--release v0.1.0` for legacy compatibility.
+  - Updated `cardvision try` (with `--detector-tier quad-s|quad-nano`) to auto-detect universal `v0.20.0` weights and build a `dinov2_224` binary bank (`bank.bin`), multi-scale `spatial.bin` v2 (`--preset dinov2`) + `spatial.json`, and a 4-corner quad `release.json`, then run `infer --spatial` automatically.
+  - Updated `cardvision next` to recognize pinned `v0.20.0` `SHA256SUMS` downloads alongside legacy `release.json` folders, and updated `cardvision/try_game/report.py` to read `accept` from `release/release.json` when `release/accept.json` is absent.
+- **Persistent consecutive post-`preparing` refusal tracking (`browser/src/remote/`, `worker-session`, `host/compute`, `host/push-compute`):**
+  - Added `FAILURE_KEY`, `readFailures`, `recordPostPreparingFailure`, `clearFailure` (and `choose.ts` wrappers `recordRuntimeFailure`, `clearRuntimeFailure`) to persist bounded, 24 h-expiring consecutive post-`preparing` refusal counters per `(id, sha256)` pointer and automatically promote repeat failures into `SKIP_KEY` (`>= 2` for `requiresWebGpu: true`, `>= 3` otherwise, ignoring `unexpected:` and frame-level errors).
+  - Added optional `recordFailure` and `onRemoteReady` hooks on `WorkerSessionEnv`, `ComputeFrameEnv`, `HostComputeEnv["release"]`, and `PushHostComputeEnv["release"]` so extensions can persist consecutive non-deterministic post-`preparing` refusals and clear counters once a remote release loads cleanly.
+
+### Changed
+
+- **Renamed repository and distribution packages to TabletopCV (`ryangswe/tabletopcv`, PyPI `tabletopcv`, npm `@tabletopcv/core`):**
+  - Updated `pyproject.toml` distribution name to `tabletopcv` while exposing both `tabletopcv` and `cardvision` console scripts (keeping the `cardvision` Python import path backward-compatible for downstream consumers).
+  - Updated standalone browser core packaging (`browser/scripts/pack-core.mjs`, `browser/CORE_README.md`, `.github/workflows/publish-npm.yml`) to `@tabletopcv/core` (`homepage: https://tabletop.cv`).
+  - Updated GitHub repository guards, OIDC release workflows (`release.yml`, `publish.yml`, `publish-npm.yml`, `dependabot-auto-merge.yml`, `scorecard.yml`, `quickstart.yml`), issue links, notices, and docs URLs to `ryangswe/tabletopcv` and `https://tabletop.cv`.
+
+### Fixed
+
+- **Remote spatial settings SHA-256 pinning & WebGPU fallback routing (`browser/src/`):**
+  - Wired optional `spatialSettingsSha256` end-to-end through `SessionOptions`, `WorkerRequest` (`load` / `load-spatial`), `worker-host` (`openSpatial` -> `loadSpatial`), `worker-session` (`plainLoad`, `splitSpatial`, `suspend`), `host/push-compute` (`splitSpatial`), and `spatialFallbackRequest` (preserving `checkRemoteSpatial`'s `{ ok, url, indexSha256 }` return shape for downstream callers, which already hold `field.spatial.sha256` from `parseSpatialPointer`). Hardened `loadSpatial` to fail closed if `settingsSha256` is pinned on a `.bin` URL or if a settings URL responds with raw `CVSPAT` binary bytes.
+  - Treated `"webgpu-required"` as a pre-fetch fallback in `chosenBeforeFetch` so non-WebGPU browsers falling back to the bundled release keep their bundled verification stage.
+  - Forwarded `{ requiresWebGpu: t.pointer.requiresWebGpu === true }` into `refusalRecorded` in `worker-session` and `host/push-compute` (aligning callers with `RefusalRecordedOptions` ahead of future consecutive-failure tracking).
+
+## [0.20.0] - 2026-12-25
+
+Consolidated universal-TCG vision milestone preparing the pre-1.0 API freeze: native 4-corner quad
+detection (`13 + C` columns, Polygon NMS, pure projective homography warp), occlusion-aware
+`SpatialStage` auto-masking & `minRawScore` OOB floor, hardened Layer-2/3 `BoardGraph` (hand
+occlusion, decklist & zone soft priors, face↔back flip resets, structured `MISSING` /
+`OCCLUDED_BY` snapshots), dual-tier `requiresWebGpu` remote selection & Tier-1 → Tier-2 cascade,
+native quad YOLOX & `DINOv2-S` spatial trainers/exporters, canonical `FrameEvidenceV1`, optional
+`release.json` `calibration` / `handThreshold` metadata, and the 3-tier `@cardvision/core` API
+split. Existing 2-class AABB, `full128`, and `spatial.bin` v1 (`CVSPAT\0\x01`) releases and
+`PROTOCOL_VERSION` 2 remain fully backward-compatible.
+
+**Changes that may need action:** `@cardvision/core` now splits its exports across three tiers:
+stable `.` / `./wasm` (`<= 45` exports), `@cardvision/core/experimental` (`BoardGraph`,
+`SpatialStage`, `LazyRangeSpatialIndex`, `computeHandVisibilityMask`, quad geometry), and
+`@cardvision/core/internal` (low-level codecs, runners, preprocessing). Consumers importing
+`BoardGraph`, `SpatialStage`, quad helpers, or low-level internals from `@cardvision/core` should
+update those import paths to `@cardvision/core/experimental` or `@cardvision/core/internal`.
+
+### Added
+
+- **3-tier `@cardvision/core` API freeze, canonical `FrameEvidenceV1`, & optional `release.json` `calibration` metadata (Phase 4):**
+  - Split `@cardvision/core` into three explicit entry tiers: lean stable `@cardvision/core` & `@cardvision/core/wasm` (`<= 45` exports including `loadRelease`, `loadSpatial`, `Pipeline`, `analyzeFrame`, `hoverAt`, `toFrameEvidence` / `FrameEvidenceV1`, `EmbeddingRecognizer`, `CardAppearanceScanner`, `TileMadGate`, `CropDiffCache`), `@cardvision/core/experimental` (`BoardGraph`, `SpatialStage`, `LazyRangeSpatialIndex`, `computeHandVisibilityMask`, quad geometry), and `@cardvision/core/internal` (low-level codecs, runners, preprocessing).
+  - Added canonical `FrameEvidenceV1` / `toFrameEvidence(analysis, tSec, boardStep?)` bridging per-frame detections, hands, and Layer-2 tracks into one versioned consumer contract.
+  - Added optional `calibration` block (`tau`, `delta`, `minRawScore`, `handThreshold`) and optional `detector.decode.handThreshold` in `release.json` (validated identically in Python and browser runtimes, leaving legacy release hashes untouched).
+  - Updated `docs/stability.md`, `PROVENANCE.md` (pinning upstream `yolox_s.pth` SHA-256 and `dinov2_vits14` Apache-2.0 lineage), `docs/release-files.md`, and `browser/CORE_README.md`.
+- **Runtime hardening across quad geometry, `SpatialStage`, `BoardGraph`, and dual-tier remote selection (`cardvision/` & `browser/src/`):**
+  - **Quad geometry & decode:** added `is_convex_quad` / `isConvexQuad` and `quad_cover_frac` / `quadCoverFrac`, bowtie radial repair in `quad_iou` / `quadIou`, convexity + homography denominator guards in `point_in_quad` / `warp_quad_rgb` (and TS mirrors), separate `max_hand_detections` / `maxHandProposals` cap in Polygon NMS, and per-class `hand_threshold` / `handThreshold` filtering.
+  - **Spatial verification & hand masking:** tri-state visibility mask (`None`/`null` = no overlap, all-zeros = insufficient-visibility abstain sentinel), masked coarse pooling (`>= 75%` subcell visibility + visible-only average + skip unsupported scales with weight renormalization), proportional visible-cell trimming, `min_raw_score` / `minRawScore` OOB floor gate, `masked_embedding_top_k` / `maskedEmbeddingTopK`, singleton `median` baseline guard, and complete `SpatialConfig.to_json()` round-trip.
+  - **`BoardGraph` Layer-2 & Layer-3 hardening:** dummy-padded `solve_gated_assignment` / `solveGatedAssignment`, in-place face↔back flip identity resets & `include_backs` / `includeBacks`, twin wrong-lock challenger escape hatch (`>= 3` obs over `>= 0.4s`), `MISSING` state + structured `occludedByTrackIds` / `occlusionReasons` / `provenance` / `rawConfidence` / `quad` / `cls` / `schemaVersion: 1`, `replacement_clear_sec` slot-replacement grace, `confirmed: false` on pre-birth buried backfill, `dt`-normalized `velFrac`, capped stacked prior boost (`max_total_prior_boost`) + raw visual floor (`min_raw_sim_for_lock`), `reset_match_memory()` + discontinuity memory clear, reusable `160×90` downsampled luma buffers, and polygon cover fraction when quads are present (bit-exact Python↔TS parity).
+  - **Dual-tier remote selection & cascade:** unified pointer selection with `rankPointers`, tier-first `requiresWebGpu` ranking when WebGPU is available, automatic Tier-1 WebGPU → Tier-2 WASM remote cascade in `chooseRelease`, multi-tier skip storage, and optional `refusalRecorded` (`{ requiresWebGpu, consecutiveFailures }`) skip-listing of deterministic WebGPU/OOM or repeated post-`preparing` refusals.
+
+- **Dual-tier `requiresWebGpu` remote release pointers (`browser/src/remote/` & `cardvision cdn`):**
+  - Added optional boolean `requiresWebGpu` on `ReleasePointer` (`parsePointer`, `parsePointers`, `selectPointerRaw`, `decide`, `chooseRelease`) so products can target a WebGPU release tier alongside a WASM fallback in `releases[]` (fail-safe: `requiresWebGpu: true` pointers are skipped unless `webGpuAvailable: true` is passed, with equal-version ties preferring the WebGPU tier).
+  - Added `--requires-webgpu` to `cardvision cdn publish-release` and `requiresWebGpu` validation in `cardvision.cdn.settings`.
+- **Vision Debug Inspector `cls_hand` & `BoardGraph` decklist prior wiring (`browser/demo/inspect.*`):**
+  - Counted `cls_hand` detections separately from card backs in `FrameInspectionSummary.hands`, wired the Inspector's boost allowlist directly into `BoardGraph.setDecklistPrior(...)`, and surfaced live `Hands`, `BoardGraph` (`V/H/M`), and `OCCLUDED_BY (HAND)` badges.
+- **`BoardGraph` `cls_hand` (`cls == 2`) occlusion & Layer-3 decklist / spatial zone soft priors (Python, `@cardvision/core`, & CLI):**
+  - Partitioned detector `cls == 2` (`DETECTOR_HAND_CLASS`) boxes (and optional explicit `hand_boxes` / `handBoxes`) as physical occluders rather than card tracks: hands covering a card penalize crop quality, freeze locked track belief (`OCCLUDED_BY(["HAND"])`), and keep stationary hand-covered cards alive up to `max_hand_occluded_sec`.
+  - Added Layer-3 soft priors to `BoardGraph` (`decklist_identities` / `decklist_boost` / `decklist_offlist_penalty`, normalized-coordinate `ZonePrior` seat/zone boosts, and hot-swap `set_decklist_prior` / `set_zone_priors` / `setDecklistPrior` / `setZonePriors` methods) plus CLI flags `--board-decklist`, `--board-decklist-boost`, and `--board-zone-priors` with bit-exact Python↔TypeScript parity.
+- **4-corner quad detector support, Polygon NMS, and pure projective homography warp (Python, `@cardvision/core`, & Vision Debug Inspector):**
+  - Strictly additive `13 + C` quad detector output contract (`cx, cy, w, h, x0..y3, obj, cls_*`, optional `cls_hand` and `nms.polygon: true`) under `arm: "yolox"`, leaving existing 2-class AABB releases and hashes untouched.
+  - Pure-NumPy (`cardvision/detect/quad.py`) and pure-TypeScript (`browser/src/detector/quad.ts`) 4-corner canonicalization, Sutherland–Hodgman Polygon NMS (keeping hands separate from card suppression), and 8×8 projective homography crop rectification (`warp_quad_rgb` / `warpQuadRgba`, zero OpenCV dependency).
+  - Updated `Detector`, `Pipeline`, `recognizeFrame`, `release.py`/`release.ts`, Python `inspect_frame_record`, and the Vision Debug Inspector (4-corner polygon overlays, exact `pointInQuad` hit-testing, and de-skewed `quad-warp` Crop Trio).
+- **Occlusion-aware `SpatialStage` auto-masking, `cardvision infer --spatial`, & static-frame focus re-verification (Python & `@cardvision/core`):**
+  - Added bit-exact `compute_hand_visibility_mask` (`cardvision/spatial/mask.py`) and `computeHandVisibilityMask` (`browser/src/spatial/mask.ts`) projecting `cls == 2` (`HAND_CLASS`) occluder boxes/quads through the card's rectified homography and chosen `0..3` rotation into the spatial patch grid, automatically wired into `Pipeline` / `Recognizer` / `recognizeFrame` when `SpatialStage` is active, with top-K trimming preserved inside visible cells on light occlusions.
+  - Added `--spatial S.json` to `cardvision infer` so CLI runs can attach `spatial.bin` v1/v2 directly.
+  - Fixed static-frame `TileMadGate` and `hoverCached` caching in `browser/src/pipeline.ts` so moving pointer `focus` onto a previously `tiltedSkipped` card immediately evicts and retries it.
+- **Native 4-corner quad detector & DINOv2-Small spatial recognizer training and export (`train_detector/quad.py`, `train_recognizer/dinov2.py`, `export/`):**
+  - Added `cardvision/train_detector/quad.py` and `cardvision train-detector --quad [--arch yolox-s|yolox-nano]` supporting 3-class (`face`, `back`, `hand`) 4-corner quad YOLOX training (`QuadIgnoreHead`, 4-way cyclic Smooth-L1 corner loss + convexity hinge + enclosing-AABB GIoU, shared clamped fp32 decode, ignore-region objectness & per-target Mosaic `hand_supervised` masking, strict `has_cards=False` ignore enforcement, virtual-camera 3D pitch homography with cheirality guard, glare/HSV/motion-blur photometric augs, tile-clipped overflow-safe Mosaic, periodic checkpoints + optional `val_jsonl` validation, and weighted multi-stream recipes).
+  - Added `cardvision/train_recognizer/dinov2.py` and `cardvision train-recognizer --backbone dinov2_vits14` (`dinov2_224` contract with built-in ImageNet normalization, occlusion cutout training, and dual `(embedding, patch_tokens)` output).
+  - Extended `cardvision export detector` (`--quad`, `--arch`, `--width`, `--height`, `--int8-weights`) and `cardvision export recognizer` (`--backbone`, `--dim`, `--spatial-output`, `--int8-weights`) with full PyTorch↔ONNX parity verification for quad coordinates, spatial patch tokens, and per-channel `int8w` exports.
+
+## [0.19.0] - 2026-12-24
+
+Vision Admin/Debug Inspector (wide stage, live hover card preview, zoom/pan, `CropDiffCache` live
+mode, and Python `--inspect-out` trace export), opt-in Layer-2 persistent tabletop `BoardGraph`
+(Python, `@cardvision/core`, CLI `--board-graph` / `--bidirectional`, and Inspector toggle),
+canonical artwork deduplication (`build-bank --dedupe-canonical`), the `dinov2_224` preprocessing
+contract, WebGPU/WASM-safe per-channel weight-only `int8w` ONNX compression (`convert-release
+--weights int8w`), and multi-scale `spatial.bin` v2 (`CVSPAT\0\x02`) with ViT `patch_tokens` and
+partial-occlusion visibility masks. Nothing is removed or renamed, `full128` and `spatial.bin` v1
+(`CVSPAT\0\x01`) releases and `CardAppearanceScanner` / `scanVideo` continue to work unchanged, and
+the two-frame contract's `PROTOCOL_VERSION` stays 2. No action is needed to upgrade.
+
+### Added
+
+- **Vision Debug Inspector wide layout, live hover card preview, zoom/pan & fast live caching (`browser/demo/inspect.*`):**
+  - Redesigned the Inspector to a full-width video stage (`76dvh`) with a flat, non-scrolling
+    horizontal detail dock below (optional **Dock right** toggle `D`), eliminating nested
+    scrollbars and crop/table clipping; locked stage aspect ratio + `containedMediaRect` mapping
+    so overlay outlines stay pixel-aligned at every viewport aspect ratio and zoom level.
+  - Added a live floating **Hover card** preview (showing reference card art, status, similarity,
+    margin, and `BoardGraph` track state right beside hovered outlines without clicking),
+    pointer-anchored zoom (`100%–400%`) & 2D drag-pan, keyboard shortcuts
+    (`+`/`-`/`0`/`D`/`[`/`]`/`Space`), and a **Labels** density selector (`Compact` default).
+  - Added a **Fast live (reuse unchanged crops)** toggle (`CropDiffCache` + static-frame `TileMadGate`
+    and adaptive chained playback loop) so live video playback only re-embeds changed cards while manual
+    **Analyze frame** / **Re-analyze frozen frame** runs a fresh full pass.
+- **Layer-2 persistent tabletop `BoardGraph` (opt-in Python, `@cardvision/core`, CLI, & Inspector):**
+  - Strictly additive, opt-in cross-frame tabletop tracker (`cardvision/infer/board_graph.py` and
+    `browser/src/board-graph.ts`, exported from `@cardvision/core` with zero DOM/OpenCV/extension
+    dependencies) leaving `CardAppearanceScanner` and `scanVideo` untouched.
+  - Tracks persistent physical card slots (`TENTATIVE`, `VISIBLE`, `MOVING`, `OCCLUDED_BY`,
+    `REMOVED`) using exact Kuhn–Munkres assignment, motion/aspect-flip debounce, a Z-Stack
+    Appearance Gate (stacking a new card pushes the buried card to `OCCLUDED_BY` instead of
+    overwriting it), a Z-Unstack Cycle Resolver, seek-discontinuity resets, bounded live-broadcast
+    memory by default, and opt-in offline bidirectional VOD propagation (`recordHistory: true`).
+  - Added `cardvision infer --board-graph` and `--bidirectional` (with fail-fast guards on invalid
+    flag combinations) plus a live **Board memory (`BoardGraph`)** toggle in the Admin/Debug
+    Inspector (`browser/demo/inspect.html`).
+- **`dinov2_224` preprocessing contract (bit-exact Python + TypeScript parity):**
+  - Pools crops to `224x224` with `POOL_V2` and scales in float32 to `[0, 1]` (matching exported
+    DINOv2 ONNX graphs with in-graph ImageNet mean/std normalization) without changing `full128`.
+  - Exposed via `cardvision build-bank --contract dinov2_224`, auto-propagated into `build-release`,
+    denormalized accurately in the Admin/Debug Inspector, and pinned by SHA-256 fixtures in
+    `browser/test/fixtures/contract.json`.
+- **WebGPU/WASM-safe per-channel weight-only `int8w` ONNX compression (`convert-release --weights int8w`):**
+  - Stores large `MatMul`/`Gemm`/`Conv` weights as per-output-channel `int8` with `Cast -> Mul`
+    back to float32 (and smaller tensors as `fp16`), shrinking DINOv2-Small from 83.4 MB to 21.3 MB
+    (18.8 MB gzipped) with ~0.9996 cosine fidelity and zero bank rebuild.
+- **Multi-scale `spatial.bin` format v2 (`CVSPAT\0\x02`) and ViT `patch_tokens` support:**
+  - Keeps `CVSPAT\0\x01` readable unchanged while adding contiguous per-card multi-scale payloads
+    (1 HTTP 206 Range request per candidate in `LazyRangeSpatialIndex`), presets
+    (`--preset dinov2` for `4x4@2b + 8x8@1b`, `dinov2-hq`, `dinov2-compact`), custom `--scales`,
+    3D `[B, S*S, C]` `patch_tokens` auto-detection in Python & browser `Embedder`, and optional
+    per-cell visibility masks for partial-occlusion verification.
+- **Canonical artwork deduplication in `cardvision build-bank` (`--dedupe-canonical`, `--dedupe-sim`):**
+  - Collapses identical-artwork printings sharing the same catalog identity (matching `artV` or
+    prototype cosine `>= --dedupe-sim`, default `0.94`) into one unit-normalized canonical
+    prototype while preserving genuinely distinct alternate-art printings as separate rows.
+  - Records collapsed variant IDs in top-level `bank["dedupe"]` metadata (preserving `bank.bin`
+    binary round-trip, `verify-release`, `identity-groups`, and additive `--base` `check-refresh`
+    guarantees byte-for-byte).
+- **Vision Admin/Debug Inspector (opt-in local dev workstation & Python trace export):**
+  - **Browser Debug Inspector (`browser/demo/inspect.html`, `browser/demo/inspect.ts`,
+    `browser/demo/inspector-core.ts`, `browser/demo/inspect.css`):** Built strictly into
+    `browser/dist/demo/` (excluded from `@cardvision/core`, extension bundles, and hosted
+    GitHub Pages builds). Visualizes raw detector boxes, dropped `excluded_rect` / `too_small`
+    boxes, rotated outlines, exact side-by-side raw vs. preprocessed ONNX model-input crop
+    reconstruction, Top-5 bank matches with pre-boost cosine & boost delta, spatial/geometric
+    stage evidence, track states, and explicit rejection reasons, with live tuning controls for
+    allowlists, boost priors, `excludeRects`, and threshold previews.
+  - **Opt-in trace hooks (TypeScript & Python):**
+    - `TopKCandidate.rawSimilarity` / `TopKCandidate.boostDelta` (and Python
+      `Candidate.raw_similarity` / `Candidate.boost_delta`, serialized as `rawSimilarity` /
+      `boostDelta`) populated only when `topK` is requested and `allowlistMode: "boost"` boosts a
+      candidate.
+    - `AnalyzeOptions.includeDroppedBoxes` / `Pipeline.analyze(..., include_dropped_boxes=True)`
+      attaching `droppedBoxes` (`excluded_rect` / `too_small`) without altering `boxes` or
+      default hot-path payloads.
+  - **Python inspector (`cardvision/infer/inspector.py`, `cardvision infer --inspect-out DIR`):**
+    Writes schema-aligned per-frame `inspection.jsonl` and exact raw + preprocessed ONNX
+    model-input crop PNG thumbnails into an external work folder outside the repository.
+
+## [0.18.1] - 2026-12-24
+
+Standalone `@cardvision/core` npm packaging (`browser/scripts/pack-core.mjs`, `npm run pack:core`,
+and isolated tarball consumer smoke tests), tokenless GitHub Actions OIDC npm publishing
+(`.github/workflows/publish-npm.yml`), and documentation updates recommending `allowlistMode: "boost"`
+for decklists and match priors. Nothing is removed or renamed, no model, release document, or
+recognizer decision changes, and the two-frame contract's `PROTOCOL_VERSION` stays 2. No action is
+needed to upgrade.
+
+### Added
+
+- **Standalone `@cardvision/core` npm packaging and OIDC publish workflow:**
+  - `browser/scripts/pack-core.mjs` (`npm run pack:core`) stages a standalone publishable
+    `@cardvision/core` package in `browser/dist/npm-core/` (version synced from `pyproject.toml`,
+    exact `onnxruntime-web` pin kept external in `dependencies`, `.` and `./wasm` ESM exports,
+    isolated consumer declarations without `@webgpu/types`, license/notice files, and
+    `browser/CORE_README.md`) without changing `cardvision-browser` or `npm run vendor`.
+  - `browser/test/pack-core.test.ts` packs a real `.tgz`, verifies strict consumer `tsc` with
+    `types: []` and `@ts-expect-error` probes, and checks Node ESM imports of both
+    `@cardvision/core` and `@cardvision/core/wasm`.
+  - `.github/workflows/publish-npm.yml` provides manual-dispatch dry-run packing and tag-gated
+    npm Trusted Publishing (OIDC with `--provenance` and post-publish install verification, zero
+    static `NPM_TOKEN` secret).
+
+### Changed
+
+- Documented `allowlistMode: "boost"` (`0.06`) as the recommended mode over `"filter"` for
+  decklists and match priors in `browser/CORE_README.md` and `cardvision infer --allowlist-mode`
+  help text, and documented `@cardvision/core` npm releases in `RELEASING.md`.
+
+## [0.18.0] - 2026-12-24
+
+Candidate-set restriction (`allowlist` and `topK`), debounced card-appearance scanning
+(`CardAppearanceScanner` and `scanVideo` / `cardvision infer --scan`), the standalone
+`@cardvision/core` browser entry with split `{ mjs, wasm }` `wasmPaths`, Browser Push Host v2
+(`startPushHostContent`, `startPushHostCompute`, `push-port`), conditional R2 / S3 `If-Match`
+index writes, and a unified zero-dependency JSON Schema validator. Nothing is removed or renamed,
+existing extension hosts and single-output models continue to work unchanged, and the two-frame
+contract's `PROTOCOL_VERSION` stays 2. Changes that may need action:
+
+- `cardvision cdn` now threads read ETags into conditional `If-Match` writes for
+  `vision/releases/index.json`, `art/index.json`, and derived art indices, refusing with a
+  non-zero exit when an index changed concurrently on the bucket (HTTP 412 / `PreconditionFailed`).
+  Re-run the command to re-read and merge cleanly.
+
+### Added
+
+- **Candidate-set restriction (`allowlist`), opt-in `topK`, and `excludeRects` (browser and Python):**
+  - `EmbeddingRecognizer` (TypeScript `browser/src/recognizer.ts`) and `Recognizer` (Python
+    `cardvision/recognize/recognizer.py`) support optional candidate-set restriction (`allowlist`
+    with `expandIdentityGroups` defaulting to `true`, `allowlistMode`: `"filter"` or `"boost"`,
+    `allowlistBoost` defaulting to `0.06`, fail-closed on empty/unmatched filter) and opt-in
+    distinct-identity `topK` with score margins (`TopKCandidate` / `best_identities`).
+  - `Pipeline.analyze`, `analyzeFrame`, worker requests, and `cardvision infer` add pre-recognition
+    normalized `excludeRects` filtering (`--exclude-rect`, repeatable), `--allowlist`,
+    `--allowlist-mode`, `--allowlist-boost`, `--no-expand-identities`, and `--top-k`, plus
+    zero-detector `hoverCached` scoring overrides in the browser pipeline.
+- **Debounced `CardAppearanceScanner` and `scanVideo` (browser and Python):**
+  - `browser/src/scanner.ts` (`CardAppearanceScanner`, `scanVideo`, `ScannerOptions`,
+    `CardAppearance`, `AppearanceEvent`, `ScanStepResult`) and `cardvision/infer/scanner.py`
+    (`CardAppearanceScanner`, `scan_video`, `ScannerOptions`, `CardAppearance`,
+    `AppearanceEvent`, `ScanStep`) combine `TileMadGate` (with `excludeRects` tile masking via
+    `excludedTileMask`) and `CropDiffCache` with temporal confirmation/disappearance debouncing
+    (`confirmFrames`, `confirmWindowSec`, `disappearAfterSec`), suppression/reset controls
+    (`suppress`, `clearSuppression`, `resetCard`), `active` / `suggestions` / `appearances`
+    snapshots, and bounded per-appearance box history.
+  - `cardvision infer --scan` runs `CardAppearanceScanner` over video inputs with
+    `--confirm-frames`, `--confirm-window`, and `--disappear-after`.
+- **Standalone `@cardvision/core` bundle and split `wasmPaths`:**
+  - `browser/src/core-entry.ts` builds to `dist/core.js`, `dist/wasm/core.js`, and `dist/core.d.ts`
+    with zero extension-host, capture-polling, remote-release, or OpenCV.js dependencies (checked
+    by `realm-check.mjs` and `bundle-purity.test.ts`), exposed via `browser/package.json` `exports`
+    (`./core`, `./wasm/core`, `./worker`, `./wasm/worker`) and vendored via
+    `npm run vendor -- --core`.
+  - `LoadOptions.wasmPaths` widens to accept `string | { mjs?: string; wasm?: string }`, letting
+    hosts with per-file size caps serve the ONNX Runtime `.mjs` glue same-origin while loading the
+    `.wasm` binary from object storage / R2.
+- **Browser Push Host v2 (experimental):**
+  - `startPushHostContent` (`browser/src/host/push-content.ts`), `startPushHostCompute`
+    (`browser/src/host/push-compute.ts`), and `createPushPortClient` / `acceptPushPortHost`
+    (`browser/src/host/push-port.ts`) replace the 250 ms polling capture loop and
+    `location.ancestorOrigins` with a nonce-bound private `MessagePort` authenticated via
+    extension IPC (Chrome and Firefox compatible), driven by `PushHoverController` and
+    `attachVideoFrameCounter` with async `grabFrame`, live `keepCard` hold switching, zero-capture
+    hover-cached card switches, and lazy geometric/spatial stages.
+
+### Changed
+
+- **Conditional R2 / S3 index writes (`cardvision cdn`):** `put_index_conditional`
+  (`cardvision/cdn/target.py`) threads read ETags through `vision/releases/index.json`,
+  `art/index.json`, and derived art indices and fails closed with `Refused` on HTTP 412 /
+  `PreconditionFailed` instead of overwriting concurrent updates.
+- **Unified JSON Schema validator (`cardvision/core/json_schema.py`):** consolidates the two
+  duplicated zero-dependency Draft 2020-12 subset validators in `cardvision/data/schema.py` and
+  `cardvision/refresh/verdict.py` into one shared module.
+
+## [0.17.0] - 2026-12-23
+
+A leaner, faster browser runtime and a compact zero-OpenCV verification stage: focus-only pointer
+recognition (`focusOnly`), 8×6 Tile-Max MAD static-frame skipping, 16×16 crop-diff caching,
+`PushHoverController`, a single `jsep.wasm` ONNX Runtime Web binary (`-13.3 MiB` under
+`--runtime all`), FP16 weight conversion (`convert-release --weights fp16`), version-targeted
+`releases[]` CDN pointers, shared viewer-language helpers (`viewerLanguage`, `languageName`), and
+the experimental `spatial.bin` mid-layer spatial-patch booster (`cardvision build-spatial`, lazy
+HTTP 206 Range loading in the browser, worker/session/host wiring, and `cardvision cdn` support).
+Nothing is removed or renamed, existing single-output models and OpenCV geometric indices continue
+to work unchanged, and the two-frame contract's `PROTOCOL_VERSION` stays 2. Changes that may need
+action:
+
+- `--runtime all` now copies only `ort-wasm-simd-threaded.jsep.{mjs,wasm}` for both WebGPU and
+  CPU WebAssembly (dropping the separate non-JSEP `ort-wasm-simd-threaded.{mjs,wasm}` pair). An
+  extension build or package check that hard-codes both WASM file names should read `ort.files`
+  from `cardvision-vendor.json` or list only the `jsep` pair.
+
+### Added
+
+- **Zero-OpenCV `spatial.bin` spatial-patch booster (experimental):**
+  - `cardvision build-spatial` exposes the recognizer's mid-layer 8×8 feature map via a zero-weight
+    `Identity` output (`spatial`) and writes a compact binary index (`spatial.bin`, magic
+    `CVSPAT\0\x01`, 1/2/8-bit quantization; 768 B/card at 2-bit for 8×8×48) plus `spatial.json`.
+  - `cardvision evaluate` / `evaluate compare` accept `--spatial` / `--other-spatial`, and
+    `cardvision cdn publish-release` accepts `--spatial` / `--spatial-index` (with optional
+    `"spatial": true` in `cdn.config.json` and `release.spatial` / `spatial: false` kill switch).
+  - Browser runtime (`browser/src/spatial/`): `parseSpatialHeader`, `parseSpatialIndex`,
+    `LazyRangeSpatialIndex` (HTTP 206 Range slicing with transparent SHA-256-verified 200 OK
+    fallback), `SpatialStage`, `loadSpatial`, `Embedder.embedBatchWithSpatial`, and
+    `Pipeline.setSpatial` — zero OpenCV.js, zero second WebGPU device, and zero extra ONNX forward
+    passes.
+  - Worker, session, remote-release, and shared hover host wiring: `load`/`load-spatial` worker
+    requests, `spatial-status` replies, `remote-release.js` `parseSpatialPointer` /
+    `checkRemoteSpatial` / `spatialFallbackRequest` / `selectPointerRaw`, and optional
+    `ProductConfig.capabilities.spatialStage` (`SPATIAL_OPTIONS`, lazy load on earliest pointer).
+- **Focus-only hover, static-frame Tile-MAD, crop-diff cache, and push-hover controller:**
+  - `Pipeline.analyze` supports `focusOnly`, `ambientMode` (`"off"` | `"boxes"` | `"recognized-idle"`),
+    `tracks`, `tileMadThreshold` (`TileMadGate` 8×6 Tile-Max MAD static skip), `hoverCached()`,
+    and `stepAmbientIdle()` (`CropDiffCache` 16×16 luma signatures).
+  - `SessionCore`, `createWorkerSession`, `createSession`, and `startHostCompute` support optional
+    `focusOnly`, `tracks`, `tileMadThreshold`, and `ProductConfig.capabilities.focusOnly`
+    (`FOCUS_ONLY_OPTIONS`).
+  - `PushHoverController` and `NoncePortBinder` exported from `cardvision.js`, `compute-session.js`,
+    `host-content.js`, and `host-compute.js`.
+- **Single-`jsep.wasm` runtime, FP16 weight conversion, and version-targeted `releases[]` pointers:**
+  - `--runtime all` ships only `ort-wasm-simd-threaded.jsep.{mjs,wasm}` for both WebGPU and CPU
+    WASM (dropping the duplicate 13.3 MiB non-JSEP WASM binary).
+  - `cardvision convert-release --weights fp16` converts ONNX float32 initializers to FP16 weights
+    with FP32 compute I/O.
+  - `parsePointers` (`browser/src/remote/pointer.ts`) and `cardvision cdn` support version-targeted
+    `releases[]` arrays alongside singular `release`.
+- `viewerLanguage` and `languageName` in the browser package (`browser/src/language.ts`): the
+  viewer-language rule of the languages recipe as one tested function (a stored choice wins, else the
+  browser's whole language list on the base subtag, else the catalog's language), and a language's
+  name in its own language. The recipe ([docs/languages.md](docs/languages.md)) points to them and
+  notes that a cards file is kept apart from the details file and that the offered list may be a
+  product's interface languages.
+- The languages recipe ([docs/languages.md](docs/languages.md)): before a language's pictures ship,
+  check that they are that language's edition and not another edition's under translated names;
+  and crop pictures served with a transparent margin to the card before comparing artwork.
+
+## [0.16.1] - 2026-12-08
+
+Fixes for failures part way through: a refresh verdict left from an earlier run, a CDN upload or
+check that fails or stalls, a crash while a file is written, a download that stalls or ends early,
+and a killed worker. Also a shown card's `others` that left out a card of another height, and new
+browser tests that replay recorded looks. Nothing is removed or renamed, no model, release document
+or recognizer decision changes, and the contract's `PROTOCOL_VERSION` stays 2. Changes that may need
+action:
+
+- `cdn publish-release` checks a refresh verdict's new `candidate.releases` field. It refuses a
+  verdict that names another release, several releases, or a judged run that recorded no release
+  id, which is what `evaluate hover` records when it is given model files instead of `--release`:
+  run it with `--release`. A verdict without the field, such as one your own tool writes, is still
+  accepted, with a warning. To have it checked, write `"candidate": {"releases": ["<release id>"]}`
+  (see Fixed).
+- `train-detector` and `train-recognizer` refuse a composites folder with no `manifest.json`, or
+  whose `labels.jsonl` was changed after `make-composites` wrote it. Generate the scenes again
+  (see Fixed).
+- `cardvision infer` on a video that reads short of its reported length prints a note on standard
+  error. A script that treats any output there as a failure should look for the exit code instead
+  (see Fixed).
+- The lock files move to opencv-python-headless 5.1 and ml_dtypes 0.7, among other updates;
+  ONNX Runtime and NumPy are unchanged.
+
+### Changed
+
+- The browser tests replay recorded looks through the hover session: what the pipeline answered,
+  look by look, on 30 s of a Rift Atlas game and 30 s of a tournament table filmed from above
+  (`browser/test/fixtures/recorded-looks/`, numbers only), with their few-pixel box wobble and
+  single missed looks. `test/recorded-hover.test.ts` checks the reading hold's mark, memory and
+  card switching, one analysis of a paused picture before the stage is ready, and the report
+  dead-band against them. `scripts/record-looks.mjs` records such a file from frames of a video.
+- The workflow templates `store-release.yml`, `extension-release.yml` and `store-status.yml` give
+  every job a deadline (`timeout-minutes`): 30 minutes for the build (as `store-check.yml`'s job,
+  which does the same work), 40 for the upload (counted from the approval; the upload itself waits up
+  to 15 minutes for addons.mozilla.org and 5 for the Chrome Web Store), 20 for the daily status
+  check, 15 for the release job and 10 for attaching to the release. A
+  stalled download or upload no longer holds a job for GitHub's six-hour default. A product that
+  copied the templates can add the same lines; a test checks that every template job has one.
+- The workflows' ffmpeg install step runs with `set -euo pipefail`, so an ffmpeg or ffprobe binary
+  that cannot run fails the step instead of passing it and failing in a later one.
+- `vendor` says, when OpenCV.js is not in `dist/`, to build it with
+  `node scripts/build-opencv.mjs --work FOLDER` and then `npm run build`, which copies it into
+  `dist/`, or to vendor with `--no-opencv`. It used to ask only for the toolkit build, which copies
+  OpenCV.js only once it has been built.
+- `tests/shard_seconds.json` has new per-file seconds, so the test parts are balanced again.
+
+### Fixed
+
+- `cardvision refresh verdict` removes the folder's old `VERDICT-R.json` or `VERDICT-N.json` before it
+  judges, so a run that stops early no longer leaves an earlier PASS behind. A verdict now records
+  `candidate.releases`, the release id the judged runs name (an added field; `null` stands for a run
+  that recorded no id), and the command prints it on its last line. `cdn publish-release` refuses a
+  verdict that carries `candidate` but names another release than the one being published, several,
+  or a run with no id. A verdict without `candidate` (written by another tool or an earlier
+  version) is accepted as before, with a warning that the gate cannot check it is for this release;
+  a tool that writes verdicts can add `"candidate": {"releases": ["<release id>"]}`.
+- `cdn publish-release --set-pointer` writes the settings file after `config.json` is uploaded, not
+  before. A failed upload leaves your copy as it was, and the log says so.
+- `cdn publish` with a settings file or an index that fails to upload now ends with the usual
+  `FAILED ... Re-run to retry.` message and a failure exit, instead of a traceback. This covers
+  the art index, the derived-set indexes and `config.json`.
+- The Node check of a release folder on the CDN (`cdn verify-release-live`, and the check
+  `cdn publish-release` runs after the upload) gives up after 10 minutes. It then says the check
+  changed nothing, to run `cdn verify-release-live --candidate ID` again, and, for a
+  `publish-release` run, that the folder is uploaded and `config.json` was not written, so run
+  `publish-release` again to finish.
+- `cdn verify` and `verify-release-live` treat a response cut off part way (an incomplete read) as an
+  unreachable address, with the usual message, instead of a traceback.
+- `cardvision pack-features` writes the shards first and the manifest last, each file through a
+  temporary name, so a write that stops part way never leaves a manifest that names shards that are
+  not there.
+- `cardvision infer --prefill-out` writes the pre-fill file under a temporary name and renames it
+  when the run finishes, so a run that fails no longer leaves a partial pre-fill that the labeling
+  tool would load. An earlier file of that name stays as it was.
+- `cardvision infer` on a video that stops reading well short of the frame count and duration the
+  file reports: it now prints one note on standard error (where it stopped and what the file
+  claimed) and processes the frames it read, with the same exit code as before. A damaged file does
+  this, and so does a healthy one that was cut without re-encoding or whose audio is longer than its
+  video, so the note is not an error.
+- `cardvision train-detector` saves `last.pth` under a temporary name and renames it over the old one
+  when the save is complete. A run that fails while saving, or earlier, no longer deletes the
+  checkpoint of the run it was replacing with `--overwrite`; after such a failure the old `last.pth`
+  stays beside the `run.json` and log of the new run.
+- The labeler writes `meta.json` before `frames.jsonl` when it saves, so a failure between the two
+  writes can no longer leave a set marked blind beside frames that used a pre-fill.
+- `cardvision make-composites --workers N`: when a worker process is killed (for example when the
+  system runs out of memory), the command stops with an error that says so instead of waiting
+  forever.
+- Downloads that read a link (`build-bank` and the contact sheet of `infer` fetching card images,
+  `import-catalog --download`, `fetch-textures`) stop reading a body that takes longer than an
+  overall deadline, which a per-read timeout did not catch. `build-bank` and `infer` also stop at
+  50 MB per image; `import-catalog` keeps its own 5 MB limit. A body that ends before the length the
+  server promised is reported as cut short. `fetch-weights` uses the same code.
+- `fetch-textures` and the download of the public pretrained weights for `train-detector` report a
+  reply that is cut off in the middle like any other failed download, instead of ending in a
+  traceback.
+- `store-upload.mjs upload`: when the Chrome Web Store is still processing an upload after the last
+  status check, the error says so instead of saying the upload "ended in IN_PROGRESS". It is not a
+  failure, but nothing was submitted for review: wait a few minutes and run the upload again, which
+  is refused while the store is still processing and then finishes.
+- The labeler answers a save it could not write (a full disk, a folder that can't be written) with
+  an error that gives the reason, instead of closing the connection, which the page reported as
+  "the server did not answer". Any other failure while handling a change the page sends gets an
+  error answer too; the terminal still shows the traceback.
+- `train-detector` and `train-recognizer` refuse a `make-composites` folder whose run did not
+  finish, instead of training on the scenes it got to. `make-composites` writes `labels.jsonl` scene
+  by scene and `manifest.json` last; both trainers now need the manifest and check the labels'
+  SHA-256 against it, as `evaluate` already did. `make-composites --overwrite` removes the old
+  `manifest.json` before it starts, so a replacing run that stops early no longer leaves the earlier
+  run's manifest beside the new, shorter labels. A folder `make-composites` finished reads as before.
+- A shown card's `others` no longer leaves out a card whose box has the shown card's top-left
+  corner and width but another height. Boxes were compared on x, y and width only, so such a card
+  counted as the shown card itself, and a host could place the tooltip over it. Focus scope's
+  overlap groups compared faces the same way and now compare all four sides too.
+
+## [0.16.0] - 2026-12-07
+
+A WebAssembly-only build of the browser runtime, Python 3.14, four more hover browser test
+checks with a timings baseline, a store check on every pull request, and a check that keeps
+`cardvision cdn` from publishing a settings file that is behind the live one. The browser
+runtime's source is unchanged (the new build is made from the same source), no model, release
+document or recognizer decision changes, and the contract's `PROTOCOL_VERSION` stays 2. Changes
+that may need action:
+
+- `cardvision cdn publish --config` and `publish-release --config` refuse a settings file that is
+  behind the live `config.json`. Publish from a fresh copy of the live file; a rollback now passes
+  `--allow-settings-change "REASON"` (see Changed).
+- `vendor --harness` copies the harness's declarations too. When a product next vendors, it removes
+  `@ts-expect-error` from those imports and drops any `--unmanaged` rule that names one of the new
+  files (see Changed).
+- The lock files move to NumPy 2.3.2, and Python 3.14 installs ONNX Runtime 1.24.1.
+
 ### Added
 
 - A WebAssembly-only build of the browser runtime, `dist/wasm/`: `cardvision.js` and `worker.js`
@@ -2092,7 +2674,17 @@ Initial public release.
 - The browser runtime, the labeling tool and a hosted demo.
 - Apache-2.0 code and weights, CC BY 4.0 labels.
 
-[Unreleased]: https://github.com/ryangswe/riftsight-vision/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/ryangswe/tabletopcv/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/ryangswe/tabletopcv/compare/v0.22.0...v0.23.0
+[0.22.0]: https://github.com/ryangswe/tabletopcv/compare/v0.21.0...v0.22.0
+[0.21.0]: https://github.com/ryangswe/tabletopcv/compare/v0.20.0...v0.21.0
+[0.20.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.19.0...v0.20.0
+[0.19.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.18.1...v0.19.0
+[0.18.1]: https://github.com/ryangswe/riftsight-vision/compare/v0.18.0...v0.18.1
+[0.18.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.16.1...v0.17.0
+[0.16.1]: https://github.com/ryangswe/riftsight-vision/compare/v0.16.0...v0.16.1
+[0.16.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/ryangswe/riftsight-vision/compare/v0.14.1...v0.15.0
 [0.15.0rc1]: https://github.com/ryangswe/riftsight-vision/compare/v0.14.1...v0.15.0rc1
 [0.14.1]: https://github.com/ryangswe/riftsight-vision/compare/v0.14.0...v0.14.1

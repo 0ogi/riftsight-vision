@@ -5,9 +5,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cardvision"
-version = "0.15.0"
-description = "Card detection and recognition for trading-card game video."
+name = "tabletopcv"
+version = "0.23.0"
+description = "Universal open-source card detection and recognition for trading-card game video."
 readme = "README.md"
 license = "Apache-2.0"
 # NOTICE refers the reader to PROVENANCE.md and TRADEMARK.md, so both travel with it.
@@ -87,6 +87,7 @@ train = [
 ]
 
 [project.scripts]
+tabletopcv = "cardvision.cli:main"
 cardvision = "cardvision.cli:main"
 
 [tool.setuptools.packages.find]
@@ -97,6 +98,7 @@ include = ["cardvision*"]
 # the schema of a refresh rule's PARAMETERS line that "cardvision refresh verdict" checks.
 [tool.setuptools.package-data]
 "cardvision.composites" = ["cc0_textures.json"]
+"cardvision.pack" = ["pack_schema.json"]
 "cardvision.refresh" = ["rule_schema.json"]
 "cardvision.train_detector" = ["default.toml"]
 "cardvision.train_recognizer" = ["default.toml"]

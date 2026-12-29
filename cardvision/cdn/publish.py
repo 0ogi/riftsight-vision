@@ -31,10 +31,25 @@ import re
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
-from cardvision.cdn.art import Plan, catalog_art_paths, catalog_card_ids, execute, make_plan, print_plan, read_live_index, scan_images
+from cardvision.cdn.art import (
+    Plan,
+    catalog_art_paths,
+    catalog_card_ids,
+    execute,
+    make_plan,
+    print_plan,
+    read_live_index_with_etag,
+    scan_images,
+)
 from cardvision.cdn import config as _config
 from cardvision.cdn.config import CONFIG_KEY, RESERVED_FIELDS, CdnConfig, Refused
-from cardvision.cdn.derived import derived_switch_problem, plan_derived, read_live_derived, uses_derived
+from cardvision.cdn.derived import (
+    derived_switch_problem,
+    plan_derived,
+    read_live_derived,
+    read_live_derived_with_etag,
+    uses_derived,
+)
 from cardvision.cdn.geo import check_release_geometric
 from cardvision.cdn.node import NodeCheck, node_check
 from cardvision.cdn.release import (
@@ -44,6 +59,7 @@ from cardvision.cdn.release import (
     load_runtimes,
     pointer_block,
     read_release_index,
+    read_release_index_with_etag,
     refresh_gate_problem,
     remote_state,
     runtime_problems,
@@ -249,6 +265,8 @@ def live_settings_gate(product: CdnConfig, public_base: str, cfg_bytes: Optional
             problems.append(f"its release block differs from the live one (both name release {mine})")
         else:
             problems.append(f"it names release {mine}, but the live file names {theirs}")
+    if check_release and live.get("releases") != cfg.get("releases"):
+        problems.append("its releases list differs from the live one")
     published = {d.kind.name: d.entry for d in data_files}
     declared = [k.name for k in product.data_files]
     # A live data-file entry this cdn.config.json does not declare: the checkout is behind the product.
@@ -269,6 +287,8 @@ def live_settings_gate(product: CdnConfig, public_base: str, cfg_bytes: Optional
         problems.append("it turns off the live namesOnly switch")
     if live.get("geometric") is False and cfg.get("geometric") is not False:
         problems.append("it turns the geometric stage back on (the live file says geometric: false)")
+    if live.get("spatial") is False and cfg.get("spatial") is not False:
+        problems.append("it turns the spatial stage back on (the live file says spatial: false)")
     if not problems:
         return None
     return ("this config.json is behind the live one: " + "; ".join(problems) + ". Card updates change the live "
@@ -331,7 +351,8 @@ VERDICT_GATES = (("R", "verdict_r", "--verdict-r"), ("N", "verdict_n", "--verdic
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
-def refresh_gate(args, log: Callable[[str], None] = print, record: Optional[dict] = None) -> bool:
+def refresh_gate(args, log: Callable[[str], None] = print, record: Optional[dict] = None,
+                 release_id: Optional[str] = None) -> bool:
     """A run that moves the pointer (--config) needs the update's two refresh verdicts
     (``cardvision refresh verdict``), each a PASS that is not a rehearsal, judged under one rule;
     or ``--no-refresh-gate`` with the reason this release is not a gated card refresh. Refuses
@@ -339,8 +360,10 @@ def refresh_gate(args, log: Callable[[str], None] = print, record: Optional[dict
     alone is accepted too, but only when the release has no new card ids against the live one:
     returns True then, and the caller must run ``no_new_cards_gate`` once it has read the live
     release (it refuses before anything is written). Otherwise returns False. A verdict
-    does not name the candidate it judged, so the log names each file with its SHA-256: which
-    files allowed the move can be checked afterwards. `record`, when given, is filled with what the
+    that carries ``candidate.releases`` (``cardvision refresh verdict`` always writes it) must list
+    exactly `release_id`; a verdict without it, written by another tool or an older version, is
+    accepted with a warning that its freshness cannot be checked. The log names each file with its
+    SHA-256: which files allowed the move can be checked afterwards. `record`, when given, is filled with what the
     release index keeps (it adds ``at`` when it writes): the hashes (cleared), or ``waived`` (the
     reason stays in the log, since the index is public)."""
     reason = getattr(args, "no_refresh_gate", None)
@@ -387,6 +410,25 @@ def refresh_gate(args, log: Callable[[str], None] = print, record: Optional[dict
             raise Refused(f"{flag} {path}: a rehearsal verdict (rehearsal {doc['rehearsal']!r})")
         if not isinstance(doc.get("rule"), str) or not SHA256_RE.fullmatch(doc["rule"]):
             raise Refused(f"{flag} {path}: no rule SHA-256")
+        if release_id is not None:
+            if "candidate" not in doc:
+                log(f"warning: {flag} {path} does not name the release it judged, so the gate cannot check that it "
+                    "is for this release; a verdict tool can add "
+                    '"candidate": {"releases": ["<release id>"]} to have it checked')
+            else:
+                candidate = doc["candidate"]
+                judged = candidate.get("releases") if isinstance(candidate, dict) else None
+                what = "replay" if gate == "R" else "new-card check"
+                if not isinstance(judged, list) or not judged:
+                    raise Refused(f"{flag} {path}: its candidate names no release; re-run the {what} and the verdict "
+                                  f"for release {release_id}")
+                if any(not isinstance(i, str) or not i for i in judged):
+                    raise Refused(f"{flag} {path}: it includes a run that recorded no release id (null), so it cannot "
+                                  f"be tied to release {release_id}; re-run the {what} with a release that records "
+                                  "its id, then the verdict")
+                if judged != [release_id]:
+                    raise Refused(f"{flag} {path}: it judged release {', '.join(judged)}, not {release_id}; re-run the "
+                                  f"{what} for this release, then the verdict")
         seen[gate] = (path, doc["rule"], hashlib.sha256(data).hexdigest())
     if "N" in seen and seen["R"][1] != seen["N"][1]:
         raise Refused(f"the verdicts were judged under different rules: R {seen['R'][1]}, N {seen['N'][1]}")
@@ -484,7 +526,7 @@ def publish_release(product: CdnConfig, args, t: Target, s3=None, verify_live=No
             log("refresh gate: not needed, no --config (the pointer does not move); the verdict options are checked "
                 "and recorded in the release index")
         record = {}
-        r_only = refresh_gate(args, log, record)
+        r_only = refresh_gate(args, log, record, release_id=lr.id)
     runtimes = runtimes if runtimes is not None else load_runtimes(product)
     problems = runtime_problems(lr.doc, min_v, max_v, runtimes, product.runtimes_label)
     if problems:
@@ -516,8 +558,64 @@ def publish_release(product: CdnConfig, args, t: Target, s3=None, verify_live=No
     elif product.geometric:
         log("note: no --geometric: installs would run this release with the geometric stage off")
 
+    spatial_path = getattr(args, "spatial", None)
+    if spatial_path:
+        if not product.spatial:
+            raise Refused("--spatial: this product has no spatial stage (cdn.config.json spatial: false)")
+        from cardvision.spatial.index import bank_mismatch, decode_spatial
+        from cardvision.spatial.stage import parse_spatial_config, spatial_config_problems
+
+        sp_file = Path(spatial_path)
+        sp_bytes = sp_file.read_bytes()
+        if len(sp_bytes) > 256 * 1024:
+            raise Refused("--spatial: settings file exceeds 256 KiB")
+        try:
+            sp_doc = json.loads(sp_bytes)
+        except json.JSONDecodeError as exc:
+            raise Refused(f"--spatial: settings file is not JSON ({exc})") from None
+        problems = spatial_config_problems(sp_doc)
+        if problems:
+            raise Refused(f"--spatial: installs would not use these settings as written: {'; '.join(problems)}")
+        try:
+            parse_spatial_config(sp_doc)
+        except ValueError as exc:
+            raise Refused(f"--spatial: {exc}") from None
+        idx_block = sp_doc.get("index") if isinstance(sp_doc, dict) else None
+        if not isinstance(idx_block, dict) or not isinstance(idx_block.get("path"), str):
+            raise Refused("--spatial: settings file must name index.path")
+        idx_rel = idx_block["path"]
+        if idx_rel != "spatial.bin":
+            raise Refused(f"--spatial: settings index.path must be 'spatial.bin' (got {idx_rel!r})")
+        idx_arg = getattr(args, "spatial_index", None)
+        idx_file = Path(idx_arg) if idx_arg else sp_file.parent / idx_rel
+        if not idx_file.is_file():
+            raise Refused(f"--spatial: spatial index file not found at {idx_file}")
+        idx_bytes = idx_file.read_bytes()
+        idx_sha = hashlib.sha256(idx_bytes).hexdigest()
+        for key, actual in (("sha256", idx_sha), ("bytes", len(idx_bytes))):
+            if key in idx_block and idx_block[key] != actual:
+                raise Refused(f"--spatial: settings index.{key} is {idx_block[key]!r}, but {idx_file.name} has {actual!r}: "
+                              "write the settings again for this file")
+        sp_idx = decode_spatial(idx_bytes)
+        problem = bank_mismatch(sp_idx, Path(args.release) / lr.doc["bank"]["path"])
+        if problem:
+            raise Refused(f"--spatial: {problem}")
+        lr.spatial_index = ReleaseFile(
+            f"{lr.prefix}{lr.id}/spatial.bin",
+            idx_bytes,
+            idx_sha,
+            "application/octet-stream",
+        )
+        lr.spatial = ReleaseFile(
+            f"{lr.prefix}{lr.id}/spatial.json",
+            sp_bytes,
+            hashlib.sha256(sp_bytes).hexdigest(),
+            "application/json",
+        )
+        log(f"spatial: {lr.spatial_index.key} ({len(idx_bytes)} bytes, {len(sp_idx.card_ids)} cards) pinned and bound to bank")
+
     data_files = load_data_files(product, getattr(args, "data_files", None) or [])
-    block = pointer_block(lr, min_v, max_v, geo_sha)
+    block = pointer_block(lr, min_v, max_v, geo_sha, requires_webgpu=bool(getattr(args, "requires_webgpu", False)))
     config = planned_config(product, args, block, data_files, t.public_base)
     problem = data_file_gate(product, t.public_base, config, data_files, get=get)
     if problem:
@@ -531,9 +629,16 @@ def publish_release(product: CdnConfig, args, t: Target, s3=None, verify_live=No
     problem = derived_gate(product, catalog_arg, t.public_base, config, None, s3, t.bucket)
     if problem:
         raise Refused(problem + "; nothing written")
-    files = lr.pinned + lr.legal + ([lr.geometric] if lr.geometric else []) + [lr.doc_file]
+    files = (
+        lr.pinned
+        + lr.legal
+        + ([lr.geometric] if lr.geometric else [])
+        + ([lr.spatial_index] if lr.spatial_index else [])
+        + ([lr.spatial] if lr.spatial else [])
+        + [lr.doc_file]
+    )
     todo, there = remote_state(s3, t.bucket, files, args.fix_metadata)
-    index = read_release_index(product, s3, t.bucket)
+    index, index_etag = read_release_index_with_etag(product, s3, t.bucket)
     log(f"remote: {len(todo)} to upload, {len(there)} already there")
     for f in todo:
         log(f"  upload {f.key} ({len(f.data)} bytes)")
@@ -546,12 +651,18 @@ def publish_release(product: CdnConfig, args, t: Target, s3=None, verify_live=No
         return 0
     now = _config.utc_now()
     try:  # the gate state first: a crash after the folder must not leave a folder with no state
-        write_release_index(product, s3, t.bucket, lr, log, idx=index, refresh_gate=record or None, gate_only=True, now=now)
+        index_etag = write_release_index(
+            product, s3, t.bucket, lr, log, idx=index, etag=index_etag, refresh_gate=record or None, gate_only=True, now=now
+        )
+    except Refused:
+        raise
     except Exception as e:
         raise Refused(f"the release index could not be written ({type(e).__name__}: {e}), so nothing was uploaded") from e
     if upload_release(s3, t.bucket, lr, todo, log):
         return 1
-    write_release_index(product, s3, t.bucket, lr, log, idx=index, uploaded=bool(todo), refresh_gate=record or None, now=now)
+    write_release_index(
+        product, s3, t.bucket, lr, log, idx=index, etag=index_etag, uploaded=bool(todo), refresh_gate=record or None, now=now
+    )
     live = verify_live or (lambda *a, **k: verify_release_live(product, *a, **k))
     if live(t.public_base, candidate=lr.id, expect_sha=block["sha256"], sessions=args.sessions,
             expect_files={f.key.rsplit("/", 1)[1]: f.sha256 for f in lr.legal}, geometric=block.get("geometric")):
@@ -564,11 +675,13 @@ def publish_release(product: CdnConfig, args, t: Target, s3=None, verify_live=No
         return 0
     if settings_recheck(product, args, t.public_base, config, data_files, get, log, check_release=False):
         return 1
+    if execute(product, s3, t.bucket, None, config, log=log):
+        if args.set_pointer:
+            log(f"{args.config} was not changed (--set-pointer writes it only after config.json is uploaded)")
+        return 1
     if args.set_pointer:
         Path(args.config).write_bytes(config)
         log(f"{args.config}: release" + (" and " + ", ".join(d.kind.name for d in data_files) if data_files else "") + " set")
-    if execute(product, s3, t.bucket, None, config, log=log):
-        return 1
     after = verify_after or (lambda base, samples: verify(product, base, samples))
     return 1 if after(t.public_base, 4) else 0
 
@@ -668,7 +781,8 @@ def plan_or_publish(product: CdnConfig, args, t: Target, s3=None, get: Optional[
         # Read once for every check below, so they all judge the same live file.
         live_cfg = read_live_config(product, t.public_base, get) if config is not None else None
         # A pointer only ever moves to a folder that verifies live (this covers rollbacks too).
-        rel = json.loads(config).get("release") if config is not None else None
+        cfg_doc = json.loads(config) if config is not None else None
+        rel = cfg_doc.get("release") if cfg_doc is not None else None
         if rel:
             get = get or product_get(product)
             live_rel = (live_cfg[1] or {}).get("release")
@@ -679,15 +793,30 @@ def plan_or_publish(product: CdnConfig, args, t: Target, s3=None, get: Optional[
             problem = release_index_gate(product, s3, t.bucket, rel, live_rel, log=log)
             if problem:
                 raise Refused(problem + "; nothing written")
+        rels = cfg_doc.get("releases") if cfg_doc is not None else None
+        if isinstance(rels, list) and rels:
+            get = get or product_get(product)
+            live_rels = (live_cfg[1] or {}).get("releases")
+            live_list = live_rels if isinstance(live_rels, list) else []
+            for entry in rels:
+                if entry in live_list or entry == rel:
+                    continue
+                problem = (pointer_check or (lambda base, r: pointer_gate(product, base, r, get=get, live_release=None)))(t.public_base, entry)
+                if problem:
+                    raise Refused(problem + "; nothing written")
+                s3 = s3 or r2_client(t)
+                problem = release_index_gate(product, s3, t.bucket, entry, None, log=log)
+                if problem:
+                    raise Refused(problem + "; nothing written")
         problem = data_file_gate(product, t.public_base, config, data_files, get=get)
         if problem:
             raise Refused(problem + "; nothing written")
         settings_guard(product, args, t.public_base, config, data_files, get, log, check_release=True, live_config=live_cfg)
     s3 = s3 or r2_client(t)
-    live = read_live_index(product, s3, t.bucket)
-    plan = make_plan(files, live, artless, cards) if args.catalog and args.images else None
+    live, live_etag = read_live_index_with_etag(product, s3, t.bucket)
+    plan = make_plan(files, live, artless, cards, index_etag=live_etag) if args.catalog and args.images else None
     if plan:
-        plan.derived = plan_derived(product, files, lambda spec: read_live_derived(product, spec, s3, t.bucket))
+        plan.derived = plan_derived(product, files, lambda spec: read_live_derived_with_etag(product, spec, s3, t.bucket))
     if args.command == "publish":  # a dry run checks it too
         problem = derived_gate(product, args.catalog, t.public_base, config, plan, s3, t.bucket)
         if problem:

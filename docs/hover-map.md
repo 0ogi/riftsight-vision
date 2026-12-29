@@ -86,10 +86,10 @@ flowchart TD
 | The contract and its version | `browser/src/compute-messages.ts#computeProtocol`, `browser/src/compute-messages.ts#PROTOCOL_VERSION` | S-X2 |
 | Session core: when and what | `browser/src/session-core.ts#SessionCore`, `browser/src/session-core.ts#SessionCoreDeps`, `browser/src/session-core.ts#SessionCoreOptions` | S-X1 |
 | Worker session | `browser/src/worker-session.ts#createWorkerSession`, `browser/src/worker-session.ts#WorkerSession`, `browser/src/worker-session.ts#WORKER_RESTARTS` | S-A9 |
-| Worker | `browser/src/worker.ts#host`, `browser/src/worker-host.ts#createWorkerHost` | S-A3, S-X1 |
-| Worker messages | `browser/src/messages.ts#WorkerRequest`, `browser/src/messages.ts#WorkerReply`, `browser/src/messages.ts#FrameResult`, `browser/src/messages.ts#BUSY_ERROR` | S-C10 |
+| Worker | `browser/src/worker.ts#host`, `browser/src/worker-host.ts#createWorkerHost` (optional `reload: true` reuses SHA-256-matched compiled ONNX models and visited remote banks/spatial stages in one warm worker) | S-A3, S-X1 |
+| Worker messages | `browser/src/messages.ts#WorkerRequest`, `browser/src/messages.ts#WorkerReply`, `browser/src/messages.ts#FrameResult`, `browser/src/messages.ts#SpatialStatus`, `browser/src/messages.ts#BUSY_ERROR` | S-C10 |
 | Product: draws the tooltip | `browser/src/capture-control.ts#CaptureControlOptions` | S-F1 |
-| The same session in one page | `browser/src/session.ts#createSession` | S-C9 |
+| The same session in one page | `browser/src/session.ts#createSession` (supports optional `createWorker` + `reloadWorker` for pooled warm workers) | S-C9 |
 
 ### 1b. Inside the compute frame
 
@@ -129,7 +129,7 @@ flowchart TD
 | Frame scheduler | `browser/src/frame-scheduler.ts#FrameScheduler`, `browser/src/frame-scheduler.ts#DRIVER_TICK_MS` | S-C1, S-C10, S-C11 |
 | Measured pacer | `browser/src/cadence.ts#MeasuredPacer`, `browser/src/cadence.ts#pacedIntervalMs`, `browser/src/cadence.ts#cadenceMs`, `browser/src/cadence.ts#activeAnalyzeIntervalMs`, `browser/src/cadence.ts#analyzeIntervalMs`, `browser/src/session-core.ts#SessionCore.applyCadence`, `browser/src/session-core.ts#SessionCore.staleBudgetMs` | S-P1, S-P4, S-P5 |
 | Worker session | `browser/src/worker-session.ts#createWorkerSession`, `browser/src/worker-session.ts#plainLoad` | S-A9 |
-| Worker host and pipeline | `browser/src/worker-host.ts#createWorkerHost`, `browser/src/pipeline.ts#Pipeline`, `browser/src/pipeline.ts#FrameAnalysis` | S-X1 |
+| Worker host and pipeline | `browser/src/worker-host.ts#createWorkerHost`, `browser/src/worker-host.ts#hoverCached`, `browser/src/worker-host.ts#ambientStep`, `browser/src/pipeline.ts#Pipeline`, `browser/src/pipeline.ts#Pipeline.hoverCached`, `browser/src/pipeline.ts#Pipeline.stepAmbientIdle`, `browser/src/pipeline.ts#Pipeline.setSpatial`, `browser/src/pipeline.ts#Pipeline.takeSpatialFailure`, `browser/src/pipeline.ts#AmbientMode`, `browser/src/pipeline.ts#AnalyzeOptions`, `browser/src/pipeline.ts#BoxResult`, `browser/src/pipeline.ts#FrameAnalysis`, `browser/src/pipeline.ts#DroppedBoxResult`, `browser/src/pipeline.ts#DroppedBoxReason` | S-X1 |
 | Hover rule: card at a point | `browser/src/hover-at.ts#hoverAt`, `browser/src/hover-at.ts#hoverCardsOf`, `browser/src/hover-layer.ts#selectHoverLayer`, `browser/src/hover-layer.ts#resolveHover`, `browser/src/hover-layer.ts#HoverOutcome` | S-W1 |
 | Shown card and hold | `browser/src/session-core.ts#SessionCore.shown`, `browser/src/session-core.ts#SHOWN_HOLD`, `browser/src/session-core.ts#READING_HOLD`, `browser/src/session-core.ts#ShownHold` | S-W4, S-W6 |
 | Post shown card | `browser/src/compute-frame.ts#onShown`, `browser/src/compute-frame.ts#postShown`, `browser/src/session-core.ts#SessionCore.publishShown`, `browser/src/session-core.ts#steady` | S-W8 |
@@ -164,8 +164,8 @@ stateDiagram-v2
 | Remake after an idle unload | `browser/src/capture-control.ts#makeFrame`, `browser/src/capture-control.ts#removeFrame` | S-A4, S-A6 |
 | Handshake | `browser/src/capture-control.ts#hello`, `browser/src/capture-control.ts#onReady` | S-A6, S-B13 |
 | Idle and its wake | `browser/src/compute-frame.ts#checkIdle`, `browser/src/compute-frame.ts#resume`, `browser/src/session-core.ts#SessionCore.workerStopped` | S-A4, S-A5 |
-| Restart once, then off | `browser/src/worker-session.ts#restartOnBundled`, `browser/src/worker-session.ts#onWorkerError`, `browser/src/worker-session.ts#onReply`, `browser/src/worker-session.ts#turnOff` | S-A9 |
-| Geometric stage on the earliest pointer | `browser/src/worker-session.ts#sendStage`, `browser/src/worker-session.ts#splitStage`, `browser/src/worker-host.ts#laterStage` | S-A3 |
+| Restart once, then off (with optional `recordFailure` / `onRemoteReady` hooks on remote status) | `browser/src/worker-session.ts#restartOnBundled`, `browser/src/worker-session.ts#onWorkerError`, `browser/src/worker-session.ts#onReply`, `browser/src/worker-session.ts#turnOff` | S-A9 |
+| Geometric or spatial stage on the earliest pointer (forwards `spatialSettingsSha256` & `spatialIndexSha256` pins; `SessionCore.fromWorker` clears `lastLook` and marks a frame presented when `spatial-status` reaches `ready`) | `browser/src/worker-session.ts#sendStage`, `browser/src/worker-session.ts#splitStage`, `browser/src/worker-session.ts#splitSpatial`, `browser/src/worker-host.ts#laterStage`, `browser/src/worker-host.ts#laterSpatial`, `browser/src/session-core.ts#SessionCore.fromWorker` | S-A3 |
 
 ### 1d. The shared hover host
 
@@ -212,7 +212,45 @@ flowchart TD
 | Settings storage and refresh | `browser/src/host/settings-core.ts#createSettingsCore`, `browser/src/host/settings-core.ts#SettingsCore` | S-H1 |
 | The view adapter and its frame handle | `browser/src/host/view.ts#ViewAdapter`, `browser/src/host/view.ts#ViewFrame`, `browser/src/host/view.ts#ViewLayout`, `browser/src/host/view.ts#createViewFrame`, `browser/src/host/view.ts#viewFrameHandle`, `browser/src/host/view.ts#fromViewFrame` | S-A10, S-W1 |
 | The outline | `browser/src/host/outline.ts#outlineRect`, `browser/src/host/outline.ts#outlinePlace`, `browser/src/host/outline.ts#CardOutline` | S-F1, S-F3, S-F4 |
-| Compute realm: origin gate, preset and hold | `browser/src/host/compute.ts#startHostCompute`, `browser/src/host/compute.ts#STANDARD_PRESET`, `browser/src/host/compute.ts#GEOMETRIC_OPTIONS` | S-A3, S-H2 |
+| Compute realm: origin gate, preset and hold | `browser/src/host/compute.ts#startHostCompute`, `browser/src/host/compute.ts#STANDARD_PRESET`, `browser/src/host/compute.ts#GEOMETRIC_OPTIONS`, `browser/src/host/compute.ts#SPATIAL_OPTIONS`, `browser/src/host/compute.ts#FOCUS_ONLY_OPTIONS` | S-A3, S-H2 |
+
+### 1e. Push Host v2 and lazy worker paths
+
+Products adopting Push Host v2 (`startPushHostContent` + `startPushHostCompute`) replace the
+cross-frame capture polling loop (`createCaptureControl` + `SessionCore`) with one unified state
+machine (`PushHoverController`) over a nonce-bound private `MessagePort` (`createPushPortClient`
+↔ `acceptPushPortHost`, authenticating the parent origin via extension IPC with no
+`location.ancestorOrigins` dependency). A presented video frame advances `frameId`
+(`attachVideoFrameCounter`), triggering a fresh `identify` request (Phase-1 focus-only
+recognition, optionally gated by 8x6 Tile-Max MAD static skip). Pointer moves over the same presented frame — or on a playing video while the next cadence capture
+is not yet due (`cadenceMs`) — issue a zero-capture `hover-cached` query against the worker's
+cached frame and detector boxes (`Pipeline.hoverCached`). When `ambientMode` is `"recognized-idle"`, remaining
+off-pointer faces run incrementally in Phase-2 `ambient-step` slices (`Pipeline.stepAmbientIdle`)
+strictly after tooltip publication, preempted immediately by any trusted pointer move.
+
+```mermaid
+flowchart TD
+  PC["Push content host: pointer, RVFC, view, outline"]
+  PP["Nonce-bound private MessagePort (Chrome and Firefox)"]
+  PH["PushHoverController: authority, hold, cadence, ambient idle"]
+  PHC["Push compute host: origin gate, release chooser, worker bridge"]
+  WH["Worker host: frame, hover-cached, ambient-step"]
+  PL["Pipeline: focusOnly, hoverCached, stepAmbientIdle"]
+  PC --> PH
+  PH <-->|"identify, hover-cached, ambient-step"| PP
+  PP <--> PHC
+  PHC --> WH --> PL
+  PL -->|"Phase-1 tooltip, then optional Phase-2 ambient"| PHC
+```
+
+| Element | Anchors | Spec |
+| --- | --- | --- |
+| Nonce-bound private port | `browser/src/push-hover.ts#NoncePortBinder`, `browser/src/host/push-port.ts#randomNonce`, `browser/src/host/push-port.ts#createPushPortClient`, `browser/src/host/push-port.ts#acceptPushPortHost` | S-B9 |
+| Video frame counter | `browser/src/push-hover.ts#attachVideoFrameCounter` | S-B5 |
+| Push content realm | `browser/src/host/push-content.ts#startPushHostContent`, `browser/src/host/push-content.ts#PushHostContentEnv` | S-A1, S-A4, S-A7, S-A10, S-B1, S-F1, S-G1, S-G4, S-H1, S-H3 |
+| Push compute realm | `browser/src/host/push-compute.ts#startPushHostCompute`, `browser/src/host/push-compute.ts#PushHostComputeEnv`, `browser/src/host/push-compute.ts#PushHostComputeStatus` | S-A3, S-A9, S-B9, S-W1 |
+| Push hover state machine | `browser/src/push-hover.ts#PushHoverController`, `browser/src/push-hover.ts#DEFAULT_PUSH_LIMITS`, `browser/src/push-hover.ts#PushHoverController.preload`, `browser/src/push-hover.ts#PushHoverController.onPointer`, `browser/src/push-hover.ts#PushHoverController.onVideoFrame`, `browser/src/push-hover.ts#PushHoverController.setHold`, `browser/src/push-hover.ts#PushHoverController.flushAmbientIdle`, `browser/src/push-hover.ts#PushHoverController.checkIdle` | S-A1, S-A4, S-A7, S-A9, S-B1, S-B2, S-B3, S-B4, S-B13, S-C7, S-W4, S-W6, S-W8 |
+| Worker lazy hover and ambient hooks | `browser/src/worker-host.ts#hoverCached`, `browser/src/worker-host.ts#ambientStep`, `browser/src/pipeline.ts#Pipeline.hoverCached`, `browser/src/pipeline.ts#Pipeline.stepAmbientIdle` (evicts pointer-focused `tiltedSkipped` proposals on cache hits and forwards `cls === 2` hand occluders to `SpatialStage`) | S-X1 |
 
 ## Layer 2: the decision points
 
@@ -457,7 +495,7 @@ flowchart TD
 flowchart TD
   KEPT{"a card is kept, pointer inside its area?"}
   OUT["show the fresh card, or nothing"]
-  SAME{"fresh is the kept card, or the pointer moved onto it?"}
+  SAME{"fresh is the kept card, pointer moved onto it, or provisional hold got fresh look?"}
   NEW["show the fresh card"]
   OLD["keep the old card, marked held once seen gone"]
 
@@ -618,6 +656,7 @@ is chosen and loaded, and a product's own tooltip, look and settings schema.
 - `browser/src/page-capture-entry.ts`
 - `browser/src/page-capture.ts`
 - `browser/src/pipeline.ts`
+- `browser/src/push-hover.ts`
 - `browser/src/session-core.ts`
 - `browser/src/session.ts`
 - `browser/src/video-events.ts`
@@ -627,6 +666,9 @@ is chosen and loaded, and a product's own tooltip, look and settings schema.
 - `browser/src/host/config.ts`
 - `browser/src/host/content.ts`
 - `browser/src/host/compute.ts`
+- `browser/src/host/push-port.ts`
+- `browser/src/host/push-content.ts`
+- `browser/src/host/push-compute.ts`
 - `browser/src/host/view.ts`
 - `browser/src/host/settings-core.ts`
 - `browser/src/host/switches.ts`

@@ -18,6 +18,7 @@
 
 import { BANK_BINARY_VERSION, binaryBankVersion, type EmbeddingBank, isBinaryBank, parseBank, parseBankBinary } from "./bank.js";
 import { FACE_CLASS } from "./detector/decode.js";
+import { QUAD_CORNER_COLUMNS } from "./detector/quad.js";
 import { readResponseBytes } from "./response-bytes.js";
 import type { DetectorSettings, FrameDetector } from "./detector/detector.js";
 import type { BatchEmbedder, EmbedderSettings } from "./embedder.js";
@@ -47,6 +48,14 @@ export interface PinnedFile {
   bytes: number;
 }
 
+/** Optional calibrated operating-point metadata carried alongside `accept` / `detector.decode`. */
+export interface ReleaseCalibration {
+  tau?: number;
+  delta?: number;
+  minRawScore?: number;
+  handThreshold?: number;
+}
+
 /** A release document, checked and narrowed to what the runtime acts on. */
 export interface VisionRelease {
   id: string;
@@ -63,13 +72,17 @@ export interface VisionRelease {
   /** The optional `tiltedRetry` block (tilt.ts): null when the release does not turn the
    *  tilted retry on. */
   tiltedRetry: TiltedRetrySettings | null;
+  /** Optional `calibration` block recording calibrated operating points (`tau`, `delta`,
+   *  `minRawScore`, `handThreshold`). Null when omitted. */
+  calibration: ReleaseCalibration | null;
 }
 
 const HEX16 = /^[0-9a-f]{16}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const SEMVER = /^\d+\.\d+\.\d+$/;
-const TOP_KEYS = ["schemaVersion", "kind", "id", "game", "locale", "detector", "recognizer", "bank", "identity", "catalog", "accept", "hover", "runtime", "tiltedRetry"];
+const TOP_KEYS = ["schemaVersion", "kind", "id", "game", "locale", "detector", "recognizer", "bank", "identity", "catalog", "accept", "hover", "runtime", "tiltedRetry", "calibration"];
 const ACCEPT_KEYS = ["tau", "delta", "rotationRetry"];
+const CALIBRATION_KEYS = ["tau", "delta", "minRawScore", "handThreshold"];
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -135,18 +148,36 @@ function detectorSettings(d: Obj): DetectorSettings | string {
   }
   if (d.faceClass !== FACE_CLASS || classes[FACE_CLASS] !== "face") return `detector.faceClass must be ${FACE_CLASS} and that class must be named "face"`;
   const out = dec.output;
-  const columns = ["cx", "cy", "w", "h", "obj", ...classes.map((name) => `cls_${name}`)];
-  if (!isObj(out) || !Array.isArray(out.columns) || out.columns.length !== columns.length || !out.columns.every((c, i) => c === columns[i])) {
-    return "detector.decode.output.columns must be cx, cy, w, h, obj and one cls_<name> per class";
+  const aabbColumns = ["cx", "cy", "w", "h", "obj", ...classes.map((name) => `cls_${name}`)];
+  const quadColumns = ["cx", "cy", "w", "h", ...QUAD_CORNER_COLUMNS, "obj", ...classes.map((name) => `cls_${name}`)];
+  const matchesCols = (expected: readonly string[]): boolean =>
+    isObj(out) && Array.isArray(out.columns) && out.columns.length === expected.length && out.columns.every((c, i) => c === expected[i]);
+  const isQuad = matchesCols(quadColumns);
+  if (!isQuad && !matchesCols(aabbColumns)) {
+    return "detector.decode.output.columns must be cx, cy, w, h, [x0..y3,] obj and one cls_<name> per class";
   }
-  if (out.anchors !== anchorCount(input.width, input.height)) {
+  if ((out as Obj).anchors !== anchorCount(input.width, input.height)) {
     return `detector.decode.output.anchors must be ${anchorCount(input.width, input.height)} for a ${input.width} x ${input.height} input`;
   }
   if (!isNum(dec.threshold) || !(dec.threshold > 0 && dec.threshold < 1)) return "detector.decode.threshold must be a number between 0 and 1";
   // The detector export checks box parity down to this score (cardvision.core.constants, as in Python).
   if (dec.threshold < 0.01) return `detector.decode.threshold ${dec.threshold} is below 0.01, the lowest score at which the detector export checks box parity`;
+  const handIndex = (classes as string[]).indexOf("hand");
+  if (dec.handThreshold !== undefined) {
+    if (handIndex < 0) return 'detector.decode.handThreshold requires "hand" in detector.decode.classes';
+    if (!isNum(dec.handThreshold) || !(dec.handThreshold > 0 && dec.handThreshold < 1)) {
+      return "detector.decode.handThreshold must be a number between 0 and 1";
+    }
+  }
   const nms = dec.nms;
-  if (!isObj(nms) || !isNum(nms.iou) || !(nms.iou > 0 && nms.iou <= 1) || nms.classAgnostic !== true || nms.greedy !== true) {
+  if (
+    !isObj(nms) ||
+    !isNum(nms.iou) ||
+    !(nms.iou > 0 && nms.iou <= 1) ||
+    nms.classAgnostic !== true ||
+    nms.greedy !== true ||
+    (nms.polygon !== undefined && (!isQuad || nms.polygon !== true))
+  ) {
     return "detector.decode.nms must give an iou above 0 and at most 1, with classAgnostic and greedy both true";
   }
   if (!isPosInt(dec.maxProposals)) return "detector.decode.maxProposals must be a whole number above 0";
@@ -155,11 +186,17 @@ function detectorSettings(d: Obj): DetectorSettings | string {
     inputName: dec.inputName,
     outputName: dec.outputName,
     letterbox: { width: input.width, height: input.height, pad: lb.pad },
-    anchors: out.anchors as number,
+    anchors: (out as Obj).anchors as number,
     classes: classes as string[],
-    decode: { threshold: dec.threshold, nmsIou: nms.iou, maxProposals: dec.maxProposals },
+    decode: {
+      threshold: dec.threshold,
+      nmsIou: nms.iou,
+      maxProposals: dec.maxProposals,
+      ...(typeof dec.handThreshold === "number" ? { handThreshold: dec.handThreshold } : {}),
+    },
     faceClass: FACE_CLASS,
     minCropPx: d.minCropPx,
+    ...(isQuad ? { quadOutput: true, handClass: handIndex >= 0 ? handIndex : null } : {}),
   };
 }
 
@@ -241,6 +278,45 @@ export function parseRelease(raw: unknown): { release: VisionRelease } | { error
     tiltedRetry = { scales: [...block.scales], maxFacesPerFrame: block.maxFacesPerFrame, budgetMs: block.budgetMs };
   }
 
+  let calibration: ReleaseCalibration | null = null;
+  if ("calibration" in raw) {
+    const cal = raw.calibration;
+    if (!isObj(cal)) return fail("calibration must be a JSON object");
+    const badCal = Object.keys(cal).filter((k) => !CALIBRATION_KEYS.includes(k));
+    if (badCal.length > 0) return fail(`calibration has unknown key(s) ${badCal.sort().join(", ")}`);
+    const outCal: ReleaseCalibration = {};
+    if ("tau" in cal) {
+      if (!isNum(cal.tau) || !(cal.tau > 0 && cal.tau <= 1)) return fail("calibration.tau must be a number above 0 and at most 1");
+      outCal.tau = cal.tau;
+    }
+    if ("delta" in cal) {
+      if (!isNum(cal.delta) || !(cal.delta >= 0 && cal.delta < 1)) return fail("calibration.delta must be a number from 0 to below 1");
+      outCal.delta = cal.delta;
+    }
+    if ("minRawScore" in cal) {
+      if (!isNum(cal.minRawScore) || !(cal.minRawScore >= 0 && cal.minRawScore <= 1)) return fail("calibration.minRawScore must be a number from 0 to 1");
+      outCal.minRawScore = cal.minRawScore;
+    }
+    if ("handThreshold" in cal) {
+      if (!settings.classes.includes("hand")) {
+        return fail('calibration.handThreshold requires "hand" in detector.decode.classes');
+      }
+      if (!isNum(cal.handThreshold) || !(cal.handThreshold > 0 && cal.handThreshold < 1)) {
+        return fail("calibration.handThreshold must be a number between 0 and 1");
+      }
+      outCal.handThreshold = cal.handThreshold;
+    }
+    calibration = outCal;
+    if (
+      settings.decode.handThreshold === undefined &&
+      outCal.handThreshold !== undefined &&
+      settings.handClass !== undefined &&
+      settings.handClass !== null
+    ) {
+      settings.decode = { ...settings.decode, handThreshold: outCal.handThreshold };
+    }
+  }
+
   return {
     release: {
       id: raw.id,
@@ -255,6 +331,7 @@ export function parseRelease(raw: unknown): { release: VisionRelease } | { error
       hover: { selection: hov.selection, maxAgeMs: hov.maxAgeMs },
       runtime: { ortWeb: rt.ortWeb, executionProviders: eps as ExecutionProvider[], wasmThreads: 1, analysisWidth: { min: aw.min, max: aw.max } },
       tiltedRetry,
+      calibration,
     },
   };
 }
@@ -382,9 +459,39 @@ export interface CatalogCard {
   art: string | null;
   /** The id of the card this one is an alternate printing of, or null. */
   printingOf: string | null;
+  /** Optional flat map of external catalog identifiers (e.g. `scryfallId`, `tcgplayerId`). */
+  externalIds?: Record<string, string>;
   /** The card's `extra` object as the catalog gives it (any keys and values), when it has one.
    *  The runtime never reads it; it is the game's own data, kept with the card. */
   extra?: Record<string, unknown>;
+}
+
+const EXTERNAL_ID_MAX_KEYS = 16;
+const EXTERNAL_ID_MAX_LEN = 128;
+const EXTERNAL_ID_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,31}$/;
+const EXTERNAL_ID_FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const EXTERNAL_ID_CONTROL_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufeff]/;
+
+/** Validate a card's optional `externalIds` map; returns an error message or null when valid. */
+export function externalIdsError(raw: unknown, where: string): string | null {
+  if (!isObj(raw)) return `${where}: "externalIds" must be a flat object of string identifiers`;
+  const keys = Object.keys(raw);
+  if (keys.length > EXTERNAL_ID_MAX_KEYS) {
+    return `${where}: "externalIds" has ${keys.length} keys (maximum ${EXTERNAL_ID_MAX_KEYS})`;
+  }
+  for (const key of keys) {
+    if (EXTERNAL_ID_FORBIDDEN_KEYS.has(key) || !EXTERNAL_ID_KEY_RE.test(key)) {
+      return `${where}: invalid externalIds key ${show(key)}`;
+    }
+    const val = raw[key];
+    if (typeof val !== "string" || val.length === 0 || val !== val.trim() || val.length > EXTERNAL_ID_MAX_LEN) {
+      return `${where}: externalIds.${key} must be a trimmed non-empty string up to ${EXTERNAL_ID_MAX_LEN} chars`;
+    }
+    if (EXTERNAL_ID_CONTROL_RE.test(val)) {
+      return `${where}: externalIds.${key} contains control or bidi characters`;
+    }
+  }
+  return null;
 }
 
 /** Everything a release loaded, checked against the document and against each other. */
@@ -412,6 +519,12 @@ export interface ReleaseLoadOptions {
   /** Called once every file the release pins is fetched and its size and SHA-256 checked,
    *  before any is read. Advisory: what it throws is ignored, and the load goes on. */
   onFetched?: () => void;
+  /** True when the caller already holds a verified, compiled detector session for this exact
+   *  release detector ref, so `detector.onnx` bytes need not be fetched or hashed again. */
+  hasCachedDetector?: (release: VisionRelease) => boolean;
+  /** True when the caller already holds a verified, compiled recognizer session for this exact
+   *  release recognizer ref, so `recognizer.onnx` bytes need not be fetched or hashed again. */
+  hasCachedRecognizer?: (release: VisionRelease) => boolean;
 }
 
 /**
@@ -563,10 +676,19 @@ export function parseCatalog(raw: unknown): { game: string; locale: string; iden
     if (printingOf !== null && !isText(printingOf)) return `card ${entry.id}: "printingOf" must be a card id or null`;
     const facetProblem = entry.facets === undefined ? null : checkCardFacets(entry.facets, decls, entry.id, seen);
     if (facetProblem !== null) return facetProblem;
+    if (entry.externalIds !== undefined) {
+      const extErr = externalIdsError(entry.externalIds, `card ${entry.id}`);
+      if (extErr !== null) return extErr;
+    }
     if (entry.extra !== undefined && !isObj(entry.extra)) {
       return `card ${entry.id}: "extra" must be an object (any keys and values), not ${show(entry.extra)}`;
     }
     const card: CatalogCard = { id: entry.id, name: entry.name, art: entry.art, printingOf };
+    if (entry.externalIds !== undefined) {
+      const cleanExt: Record<string, string> = {};
+      for (const [k, v] of Object.entries(entry.externalIds as Record<string, string>)) cleanExt[k] = v;
+      card.externalIds = cleanExt;
+    }
     if (entry.extra !== undefined) card.extra = entry.extra as Record<string, unknown>;
     byId.set(card.id, card);
     cards.push(card);
@@ -607,14 +729,23 @@ export async function loadReleaseData(releaseUrl: string, deps: ReleaseDeps = de
       throw new ReleaseFailure(`release: measured on onnxruntime-web ${release.runtime.ortWeb}, this build runs ${opts.ortWeb} (major and minor version must match)`);
     }
 
+    const detCached = opts.hasCachedDetector?.(release) === true;
+    const recCached = opts.hasCachedRecognizer?.(release) === true;
     try {
-      opts.onDocument?.([release.detector, release.recognizer, release.bank, release.identity.groups, release.catalog].reduce((sum, ref) => sum + ref.bytes, 0));
+      const refs = [
+        ...(detCached ? [] : [release.detector]),
+        ...(recCached ? [] : [release.recognizer]),
+        release.bank,
+        release.identity.groups,
+        release.catalog,
+      ];
+      opts.onDocument?.(refs.reduce((sum, ref) => sum + ref.bytes, 0));
     } catch {
       // Advisory: a caller's display cannot stop the load.
     }
     const [detBuf, recBuf, bankBuf, groupsBuf, catBuf] = await Promise.all([
-      fetchPinned(deps, releaseUrl, release.detector, "detector"),
-      fetchPinned(deps, releaseUrl, release.recognizer, "recognizer"),
+      detCached ? Promise.resolve(new ArrayBuffer(0)) : fetchPinned(deps, releaseUrl, release.detector, "detector"),
+      recCached ? Promise.resolve(new ArrayBuffer(0)) : fetchPinned(deps, releaseUrl, release.recognizer, "recognizer"),
       fetchPinned(deps, releaseUrl, release.bank, "bank"),
       fetchPinned(deps, releaseUrl, release.identity.groups, "identity.groups"),
       fetchPinned(deps, releaseUrl, release.catalog, "catalog"),

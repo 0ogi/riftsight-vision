@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 cff-version: 1.2.0
 message: "If you use these models, labels or tools, please cite this repository."
-title: "riftsight-vision: open weights, labels and tools for recognizing trading cards in gameplay video"
+title: "TabletopCV: universal open weights, labels and tools for recognizing trading cards in gameplay video"
 type: software
 authors:
   - family-names: "Yang"
@@ -9,7 +9,7 @@ authors:
 license:
   - Apache-2.0
   - CC-BY-4.0
-version: "0.15.0"
+version: "0.23.0"
 abstract: >-
   A card detector, a card recognizer, the embedding bank and accept rule they run with, labels
   on public gameplay video as a manifest, and the tools that train, label and evaluate. Built
@@ -23,5 +23,5 @@ keywords:
   - object detection
   - image retrieval
   - trading card games
-repository-code: "https://github.com/ryangswe/riftsight-vision"
-date-released: "2026-11-17"
+repository-code: "https://github.com/ryangswe/tabletopcv"
+date-released: "2026-12-28"

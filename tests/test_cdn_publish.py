@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from cardvision.cdn.config import CONFIG_KEY, Refused
@@ -19,6 +20,7 @@ from cardvision.cdn.release import RELEASE_CACHE, load_local_release, pointer_bl
 from cardvision.cdn.settings import load_data_file
 from cardvision.cdn.target import Target
 from cardvision.cdn.verify import verify_release_live
+from cardvision.spatial.index import encode_spatial, normalize_spatial_chw
 from support_cdn import (
     BASE, EXAMPLE_SETTINGS, GEO_CONFIG, PANEL_CONFIG, RID, FakeS3, new_models, no_urlopen, node_ok, product, quiet,
     refused, release_args, same_models, write_release,
@@ -91,6 +93,49 @@ def test_every_check_comes_before_any_write(config, setup):
     assert pr(p, SimpleNamespace(**{**vars(a), "set_pointer": True, "sessions": True}), FakeS3(), refs, runtimes=new_models(refs)) == 0
     assert refused(lambda: pr(p, SimpleNamespace(**{**vars(a), "set_pointer": True}), FakeS3(), refs,
                               runtimes={"0.3.0": {"ortWeb": "1.30.0"}})), "another ORT minor"
+
+
+@pytest.mark.parametrize("doc, said", [
+    ({"index": {"path": "spatial.bin"}, "config": {"penalty": 0.05}}, r"not use these settings as written: unknown key\(s\) config"),
+    ({"index": {"path": "spatial.bin"}, "fusion": {"baseline": "mean"}}, "baseline must be 'median' or 'none'"),
+    ([], "must be a JSON object"),
+    # Settings in the right place pass this check and reach the next one.
+    ({"index": {"path": "spatial.bin"}, "fusion": {"penalty": 0.05}}, "spatial index file not found"),
+])
+def test_spatial_settings_that_installs_would_ignore_are_refused(setup, doc, said):
+    p = product({**PANEL_CONFIG, "spatial": True}, setup.tmp)
+    settings = setup.tmp / "spatial.json"
+    settings.write_text(json.dumps(doc))
+    s3 = FakeS3()
+    args = SimpleNamespace(**{**vars(setup.args), "dry_run": False, "set_pointer": True, "spatial": str(settings)})
+    with pytest.raises(Refused, match=said):
+        pr(p, args, s3, setup.refs)
+    assert not s3.puts, "refused before any write"
+
+
+def test_spatial_settings_must_match_the_index_file_they_ship_with(setup, monkeypatch):
+    """A stale index.sha256 used to publish, and a loader that checks it then refuses the index."""
+    monkeypatch.setattr("cardvision.spatial.index.bank_mismatch", lambda index, bank: None)  # the toy bank is not a real one
+    p = product({**PANEL_CONFIG, "spatial": True}, setup.tmp)
+    cells = normalize_spatial_chw(np.random.default_rng(3).standard_normal((2, 16, 8, 8)).astype(np.float32))
+    body = encode_spatial(["C0", "C1"], cells, grid=(8, 8), layer="mid8", bits=2)
+    (setup.tmp / "spatial.bin").write_bytes(body)
+    sha = hashlib.sha256(body).hexdigest()
+    settings = setup.tmp / "spatial.json"
+    args = SimpleNamespace(**{**vars(setup.args), "dry_run": False, "set_pointer": True, "spatial": str(settings)})
+
+    for stale, said in (({"sha256": "0" * 64}, "index.sha256 is '0000"), ({"sha256": sha, "bytes": len(body) + 1}, "index.bytes is")):
+        settings.write_text(json.dumps({"index": {"path": "spatial.bin", **stale}}))
+        s3 = FakeS3()
+        with pytest.raises(Refused, match=said):
+            pr(p, args, s3, setup.refs)
+        assert not s3.puts, "refused before any write"
+
+    for named in ({}, {"sha256": sha}, {"sha256": sha, "bytes": len(body)}):
+        settings.write_text(json.dumps({"index": {"path": "spatial.bin", **named}}))
+        s3 = FakeS3()
+        assert pr(p, args, s3, setup.refs, verify_live=lambda *a, **k: 0) == 0
+        assert s3.objects[f"{PREFIX}{RID}/spatial.bin"]["Body"] == body
 
 
 def test_a_new_model_is_noticed_against_the_live_pointer(setup):
@@ -180,6 +225,25 @@ def test_a_pointer_already_in_the_config_needs_no_set_pointer(setup):
     lr = load_local_release(p, setup.folder, setup.legal)
     setup.cfg_file.write_text(json.dumps({**CFG, "release": pointer_block(lr, "0.3.0", None)}))
     assert pr(p, setup.args, FakeS3(), setup.refs) == 0
+
+
+def test_publish_release_requires_webgpu_flag_writes_pointer(setup):
+    import argparse
+    from cardvision.cdn.commands import add_arguments
+
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    parsed = parser.parse_args(["publish-release", "--release", str(setup.folder), "--min-version", "0.3.0", "--requires-webgpu"])
+    assert parsed.requires_webgpu is True
+
+    p = product(PANEL_CONFIG, setup.tmp)
+    lr = load_local_release(p, setup.folder, setup.legal)
+    s3 = FakeS3()
+    args = SimpleNamespace(**{**vars(setup.args), "dry_run": False, "set_pointer": True, "requires_webgpu": True})
+    assert pr(p, args, s3, setup.refs, verify_live=lambda *a, **k: 0) == 0
+    written = json.loads(setup.cfg_file.read_text())
+    assert written["release"] == pointer_block(lr, "0.3.0", None, requires_webgpu=True)
+    assert written["release"]["requiresWebGpu"] is True
 
 
 def test_a_data_file_the_config_does_not_name_is_refused_before_uploads(setup):
@@ -663,7 +727,8 @@ def test_the_command_exits_3_for_such_a_move(setup, move, monkeypatch, capsys):
 def test_a_folder_uploaded_with_verdicts_can_be_pointed_at_and_the_log_names_them(setup, move, tmp_path):
     r, n = tmp_path / "VERDICT-R.json", tmp_path / "VERDICT-N.json"
     for path, gate in ((r, "R"), (n, "N")):
-        path.write_text(json.dumps({"gate": gate, "rule": "1" * 64, "verdict": "PASS", "rehearsal": False}))
+        path.write_text(json.dumps({"gate": gate, "rule": "1" * 64, "verdict": "PASS", "rehearsal": False,
+                                   "candidate": {"releases": [RID]}}))
     s3 = FakeS3()
     upload_folder(setup, s3, verdict_r=str(r), verdict_n=str(n))
     rec = index_of(s3)[RID]["refreshGate"]
@@ -1032,6 +1097,9 @@ def test_the_live_settings_gate(tmp_path):
     assert "HTTP 503" in gate(LIVE, get=live_is(b"", 503)), "the live file can't be read: refused, not passed"
     assert gate(LIVE | {"release": OLD}, check_release=False) is None, "publish-release sets the pointer itself"
     assert "drops" in gate(LIVE | {"detailsJa": None}, check_release=False), "and keeps the rest of the live file"
+    assert "its releases list differs from the live one" in gate(LIVE | {"releases": [OLD]}, live=LIVE | {"releases": [NEW]})
+    assert gate(LIVE | {"releases": [NEW]}, live=LIVE | {"releases": [NEW]}) is None
+    assert gate(LIVE | {"releases": [OLD]}, live=LIVE | {"releases": [NEW]}, check_release=False) is None
     assert live_settings_gate(p, BASE, None, get=lambda *a, **k: pytest.fail("fetched")) is None, "no config: nothing to check"
 
 
@@ -1258,3 +1326,21 @@ def test_the_override_is_not_undone_by_the_reread_before_config_json(setup):
                         allow_settings_change="roll back (test)")
     assert plan_or_publish(p, args, TGT, s3=s3, get=live_is(LIVE), pointer_check=lambda b, r: None, log=quiet) == 0
     assert s3.put_keys == [mine.key, CONFIG_KEY]
+
+
+def test_plan_or_publish_gates_new_entries_in_releases_array(tmp_path):
+    p = product(TWO_KINDS, tmp_path)
+    cfg_file = tmp_path / "with-releases.json"
+    v2 = {**OLD, "minimumExtensionVersion": "0.5.0"}
+    cfg_file.write_text(json.dumps(LIVE | {"releases": [NEW, v2]}))
+    seen = []
+
+    def check(base, rel):
+        seen.append(rel)
+        return "blocked v2" if rel["id"] == v2["id"] else None
+
+    s3 = FakeS3()
+    args = publish_args(config=str(cfg_file), dry_run=True, allow_settings_change="add v2 target")
+    with pytest.raises(Refused, match="blocked v2"):
+        plan_or_publish(p, args, TGT, s3=s3, get=live_is(LIVE), pointer_check=check, log=quiet)
+    assert any(r["id"] == v2["id"] for r in seen) and not s3.puts

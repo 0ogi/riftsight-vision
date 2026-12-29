@@ -4,8 +4,9 @@
 
 A card game is often printed in several languages. An extension built on this runtime can
 show the hovered card in the viewer's language (its picture, its text, or both) while
-recognition stays exactly as it is. This page is a recipe, not a module: the toolkit publishes
-and checks the files, and the extension picks what to show. It is written from work on two
+recognition stays exactly as it is. This page is a recipe: the toolkit publishes and checks the
+files, and the extension picks what to show, with the language rule and names from
+`browser/src/language.ts`. It is written from work on two
 extensions built on this runtime, one adding translated card text and one translated card
 pictures.
 
@@ -34,34 +35,44 @@ pictures.
   database can show a field differently from the printed card (a type line split into an icon
   and a word, for example): compare against what is printed, and note which fields the check
   covered.
+- **Check that a language's pictures are really in that language.** A publisher's site for one
+  language can list its cards under translated names and still show another edition's pictures.
+  In one game, of the 5,138 pictures whose card id was also on another edition's site, 4,185 were
+  byte-identical to that site's files, and a random sample of the rest, checked by eye, was that
+  edition too (re-encoded copies and promotional cards with a regional stamp). Before a
+  language's pictures ship, compare their hashes with the editions you already hold and look at a
+  sample. If they are another edition's, don't offer pictures in that language: the hover keeps
+  the catalog's pictures, and any translated text still applies.
 - **The browser's languages are the default, and a setting may override them.** Offer a card
   language choice: Automatic (the default), the catalog's language, then each offered language.
-  Name each one in its own language (`new Intl.DisplayNames([code], { type: "language" }).of(code)`),
-  so that a language added later appears with no new version. Automatic walks the whole of
+  Name each one in its own language (`languageName(code)`, below), so that a language added later
+  appears with no new version. Automatic walks the whole of
   `navigator.languages`, not only its first entry, and takes the first one whose base subtag is
   the catalog's language or an offered translation. A stored choice that the settings file no
   longer offers follows the browser until it is offered again; keep the stored choice. The card
-  language is separate from the extension's own interface, which follows the browser.
+  language is separate from the extension's own interface unless the product chooses to drive its
+  interface from the same setting (see "Offered languages need not be card files").
 
-  ```ts
-  function viewerLanguage(
-    offered: readonly string[],
-    choice = "auto",
-    languages: readonly string[] = navigator.languages?.length ? navigator.languages : [navigator.language],
-    catalog = "en",
-  ): string {
-    if (choice !== "auto" && (choice === catalog || offered.includes(choice))) return choice;
-    for (const l of languages) {
-      const base = (l || "").toLowerCase().split(/[-_]/)[0];
-      if (base === catalog || offered.includes(base)) return base;
-    }
-    return catalog;
-  }
-  ```
+  The rule is `viewerLanguage(offered, choice, languages, catalog = "en")` in
+  [`browser/src/language.ts`](../browser/src/language.ts), a pure function: pass `navigator.languages`
+  as `languages` and the stored choice (or `"auto"`) as `choice`. `languageName(code)` in the same
+  file gives the own-language name for the menu, with its first letter capitalised ("Français").
 
   With French offered: `["fr-CA"]` gives `fr`, `["ja", "fr"]` gives `fr`, and `["en-US", "fr"]`
-  gives `en`, the catalog's language, because it comes first. It works the same in Chrome and
-  Firefox. The catalog's own language is never one of the offered translations.
+  gives `en`, the catalog's language, because it comes first. A tag's base subtag is all that is
+  compared, so `zh-TW`, `zh-Hant` and `zh_TW` all give `zh` when `zh` is offered. It works the
+  same in Chrome and Firefox. The catalog's own language is never one of the offered translations. Offered codes are base
+  subtags (`fr`, `zh`): Automatic compares only base subtags, so a region code such as `pt-BR` in
+  the offered list is reachable only as a stored choice.
+- **Offered languages need not be card files.** The `offered` list may be a product's interface
+  languages rather than only the languages it has card files for, so a language with an interface
+  but no card files still resolves; its cards then show in the catalog's language.
+- **Names that show without details can live in their own small file.** The example under
+  "Publishing" keeps a language's names inside its details file, which suits a product that shows
+  names only with details. A product whose hover shows the name and picture with details off can
+  instead keep a small per-language file of names and picture hashes, loaded whenever the language
+  is in use, apart from the details file, which is loaded only while details show. Then a
+  language's names and pictures don't wait on, or pay for, the larger details.
 - **Credit every source** in the extension's notices and store listing. If a source's license
   is share-alike, keep its data in its own files with that license named inside them, apart
   from the extension's code. Read the publisher's terms for its pictures and text before you
@@ -144,7 +155,19 @@ otherwise.
 Card numbers usually match across a game's language editions, but not always for alternate
 arts (parallels, reprints with new artwork). The same number in another language can be a
 different artwork, so a number alone is not enough. Compare the artwork itself, leaving out the
-text box, and match each printing in three steps:
+text box and anything printed in different places across editions, such as a watermark on preview
+pictures. In one game, one edition printed its watermark lower on the card than the others, so for
+that language the comparison used only the artwork between 10% and 40% of the card's height,
+which ends above the watermark.
+
+Crop before you compare. Some sources serve each picture, in several sizes, with a transparent
+margin around the card, so the file's shape is not the card's and a strip measured on the file's
+height lands in the wrong place on the card. Crop every picture to the bounding box of its
+non-transparent pixels first; the cropped picture then has the card's own shape at every size. In
+that game, another language's pictures carried the same watermark and used the same strip; on its
+4,906 printings, the artwork comparison matched 33 without the crop and 3,264 with it.
+
+Match each printing in three steps:
 
 1. **Same number, confirmed by the artwork.** Take the printing with the same number in that
    language when its artwork scores above a high threshold.

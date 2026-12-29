@@ -15,7 +15,6 @@ import http.client
 import os
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,6 +23,7 @@ from pathlib import Path
 
 import cardvision
 from cardvision import release_assets
+from cardvision.core.body import BodyTooSlow, read_body
 from cardvision.core.tls import CERTIFICATE_HELP, is_certificate_failure, tls_context
 
 SUMMARY = "Download the released weights into a folder, check every file, then verify the release."
@@ -75,21 +75,11 @@ def _get(url: str, limit: int) -> bytes:
         raise FetchWeightsError(f"refused link {url!r}: only http and https are fetched")
     request = urllib.request.Request(url, headers={"User-Agent": f"cardvision/{cardvision.__version__} fetch-weights"})
     opener = urllib.request.build_opener(_HttpOnlyRedirects(), urllib.request.HTTPSHandler(context=tls_context()))
-    started = time.monotonic()
-    allowed = max(MIN_DEADLINE, limit / MIN_RATE)
-    chunks: list[bytes] = []
-    total = 0
     try:
         with opener.open(request, timeout=TIMEOUT) as response:
-            while total <= limit:
-                chunk = response.read1(min(1 << 16, limit + 1 - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-                if time.monotonic() - started > allowed:
-                    raise FetchWeightsError(f"{url}: too slow ({total} bytes in {time.monotonic() - started:.0f} s; "
-                                            f"the limit is {allowed:.0f} s)")
+            return read_body(response, limit, min_deadline=MIN_DEADLINE, min_rate=MIN_RATE)
+    except BodyTooSlow as error:
+        raise FetchWeightsError(f"{url}: {error}") from None
     except urllib.error.HTTPError as error:
         raise FetchWeightsError(f"could not fetch {url}: HTTP {error.code}") from None
     except (urllib.error.URLError, OSError) as error:
@@ -100,7 +90,6 @@ def _get(url: str, limit: int) -> bytes:
                                 "check the connection and run the command again") from None
     except http.client.HTTPException as error:
         raise FetchWeightsError(f"could not fetch {url}: {type(error).__name__} {error}".rstrip()) from None
-    return b"".join(chunks)
 
 
 def parse_sums(text: str) -> dict[str, str]:
@@ -210,7 +199,10 @@ def _write(final: Path, data: bytes) -> None:
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("dir", metavar="DIR",
-                        help="the folder to put the eight files in (created if missing); not inside the repository")
+                        help="the folder to put the released weights in (created if missing); not inside the repository")
+    parser.add_argument("--release", choices=("universal", "v0.1.0"), default="universal",
+                        help="which release bundle to fetch: universal (default, v0.20.0 universal DINOv2-S + quad YOLOX) "
+                             "or v0.1.0 (legacy Riftbound-specific bundle)")
     parser.add_argument("--list", action="store_true",
                         help="print the files, their sizes and addresses, and stop: no request is made")
     parser.add_argument("--overwrite", action="store_true",
@@ -238,9 +230,17 @@ def dir_problem(raw: str | Path) -> list[str] | None:
     return None
 
 
+def _bundle_for(release: str) -> tuple[tuple[release_assets.Asset, ...], str, str]:
+    if release == "v0.1.0":
+        return release_assets.LEGACY_ASSETS, release_assets.LEGACY_BASE_URL, release_assets.LEGACY_RELEASE_TAG
+    return release_assets.ASSETS, release_assets.BASE_URL, release_assets.RELEASE_TAG
+
+
 def run(args: argparse.Namespace) -> int:
+    release = getattr(args, "release", "universal")
+    assets, base_url, tag = _bundle_for(release)
     if args.list:
-        for line in list_lines(release_assets.ASSETS, release_assets.BASE_URL):
+        for line in list_lines(assets, base_url):
             print(line)
         return 0
     problem = dir_problem(args.dir)
@@ -251,11 +251,15 @@ def run(args: argparse.Namespace) -> int:
         return 1
     args.dir = Path(args.dir)
     try:
-        fetch_weights(args.dir, overwrite=args.overwrite)
+        fetch_weights(args.dir, assets=assets, base_url=base_url, overwrite=args.overwrite)
     except FetchWeightsError as error:
         print("cardvision fetch-weights: failed", file=sys.stderr)
         print(f"  - {error}", file=sys.stderr)
         return 1
-    from cardvision.bank.commands import _verify_release
+    if any(asset.name == "release.json" for asset in assets) and (args.dir / "release.json").is_file():
+        from cardvision.bank.commands import _verify_release
 
-    return _verify_release(argparse.Namespace(release=args.dir / "release.json"))
+        return _verify_release(argparse.Namespace(release=args.dir / "release.json"))
+    models = sum(1 for asset in assets if asset.name.endswith(".onnx"))
+    print(f"weights {tag}: ok ({models} model file(s) verified against {release_assets.SUMS_NAME})")
+    return 0

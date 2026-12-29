@@ -123,6 +123,7 @@ from cardvision.core.bank_binary import is_binary_bank, read_bank_bytes, read_ba
 from cardvision.core.catalog import IDENTITY_NAME, IDENTITY_RULES, CatalogError, parse_catalog
 from cardvision.core.constants import DETECTOR_FACE_CLASS, DETECTOR_MIN_CROP_PX, DETECTOR_PARITY_SCORE_FLOOR
 from cardvision.core.preprocess import FULL128
+from cardvision.detect.quad import QUAD_BOX_COLUMNS, QUAD_CLASS_NAMES, QUAD_CORNER_COLUMNS
 from cardvision.recognize.accept import ACCEPT_KEYS, AcceptRule, accept_errors
 from cardvision.recognize.tilt import TiltedRetry, tilted_retry_errors
 
@@ -130,7 +131,7 @@ RELEASE_SCHEMA_VERSION = 1
 RELEASE_KIND = "vision-release"
 
 DETECTOR_ARMS = ("yolox",)
-WEIGHT_FORMATS = ("fp32", "fp16w")
+WEIGHT_FORMATS = ("fp32", "fp16w", "int8w")
 IDENTITY_LEVELS = IDENTITY_RULES
 IDENTITY_LEVEL = IDENTITY_NAME  # the level of a release whose catalog states no rule
 IDENTITY_DISPLAYS = ("best-printing", "representative")
@@ -139,9 +140,12 @@ EXECUTION_PROVIDERS = ("webgpu", "wasm")
 YOLOX_STRIDES = (8, 16, 32)
 
 _TOP_KEYS = ("schemaVersion", "kind", "id", "game", "locale", "detector", "recognizer", "bank", "identity",
-             "catalog", "accept", "hover", "runtime", "tiltedRetry")
-_SETTINGS_KEYS = ("detector", "recognizer", "identity", "hover", "runtime", "tiltedRetry")
-TILTED_RETRY = "tiltedRetry"  # the optional block
+             "catalog", "accept", "hover", "runtime", "tiltedRetry", "calibration")
+_SETTINGS_KEYS = ("detector", "recognizer", "identity", "hover", "runtime", "tiltedRetry", "calibration")
+TILTED_RETRY = "tiltedRetry"  # optional block
+CALIBRATION = "calibration"  # optional block
+_CALIBRATION_KEYS = ("tau", "delta", "minRawScore", "handThreshold")
+_OPTIONAL_DECODE_KEYS = ("handThreshold",)
 _SEAL_KEYS = ("path", "sha256", "bytes")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
@@ -159,6 +163,22 @@ class ReleaseError(ValueError):
 def yolox_anchor_count(width: int, height: int) -> int:
     """How many predictions a YOLOX head makes for an input of this size (strides 8, 16, 32)."""
     return sum((width // stride) * (height // stride) for stride in YOLOX_STRIDES)
+
+
+def default_quad_detector(
+    width: int = 960,
+    height: int = 544,
+    classes: tuple[str, ...] = QUAD_CLASS_NAMES,
+) -> dict[str, Any]:
+    """The detector block for a 4-corner quad YOLOX model, without its file seal and version."""
+    block = default_detector(width, height)
+    cls_list = list(classes)
+    block["decode"]["classes"] = cls_list
+    block["decode"]["output"]["columns"] = [
+        "cx", "cy", "w", "h", *QUAD_CORNER_COLUMNS, "obj", *(f"cls_{name}" for name in cls_list),
+    ]
+    block["decode"]["nms"]["polygon"] = True
+    return block
 
 
 def default_detector(width: int = 640, height: int = 384) -> dict[str, Any]:
@@ -361,7 +381,8 @@ def _detector_errors(det: Mapping[str, Any], model: ModelInfo | None) -> list[st
     expected = default_detector(size["width"], size["height"])["decode"]
     if not isinstance(decode, Mapping):
         return errors + ["detector.decode must be an object"]
-    missing, unknown = sorted(set(expected) - set(decode)), sorted(set(decode) - set(expected))
+    missing = sorted(set(expected) - set(decode))
+    unknown = sorted(set(decode) - set(expected) - set(_OPTIONAL_DECODE_KEYS))
     if missing or unknown:
         return errors + [f"detector.decode does not have the keys of the {arm} contract "
                          f"(missing {missing}, unknown {unknown})"]
@@ -394,12 +415,20 @@ def _detector_errors(det: Mapping[str, Any], model: ModelInfo | None) -> list[st
         errors.append('detector.decode.classes must name class detector.faceClass "face"')
     output = decode["output"]
     columns = None
+    is_quad = False
     if not isinstance(output, Mapping) or set(output) != set(expected["output"]):
         errors.append("detector.decode.output does not have the keys of the contract")
     else:
         columns = output["columns"]
-        if classes is not None and columns != ["cx", "cy", "w", "h", "obj", *(f"cls_{name}" for name in classes)]:
-            errors.append("detector.decode.output.columns must be cx, cy, w, h, obj and one cls_<name> per class")
+        if classes is not None:
+            aabb_cols = ["cx", "cy", "w", "h", "obj", *(f"cls_{name}" for name in classes)]
+            quad_cols = ["cx", "cy", "w", "h", *QUAD_CORNER_COLUMNS, "obj", *(f"cls_{name}" for name in classes)]
+            if columns == quad_cols:
+                is_quad = True
+            elif columns != aabb_cols:
+                errors.append(
+                    "detector.decode.output.columns must be cx, cy, w, h, [x0..y3,] obj and one cls_<name> per class"
+                )
         if output["anchors"] != yolox_anchor_count(size["width"], size["height"]):
             errors.append(
                 f"detector.decode.output.anchors must be {yolox_anchor_count(size['width'], size['height'])} "
@@ -410,10 +439,18 @@ def _detector_errors(det: Mapping[str, Any], model: ModelInfo | None) -> list[st
     elif decode["threshold"] < DETECTOR_PARITY_SCORE_FLOOR:
         errors.append(f"detector.decode.threshold {decode['threshold']} is below {DETECTOR_PARITY_SCORE_FLOOR}, "
                       "the lowest score at which the detector export checks box parity")
+    if "handThreshold" in decode:
+        if classes is None or "hand" not in classes:
+            errors.append('detector.decode.handThreshold requires "hand" in detector.decode.classes')
+        elif not _is_number(decode["handThreshold"]) or not 0 < decode["handThreshold"] < 1:
+            errors.append("detector.decode.handThreshold must be a number between 0 and 1")
     nms = decode["nms"]
-    if not isinstance(nms, Mapping) or set(nms) != {"iou", "classAgnostic", "greedy"} \
+    nms_keys = set(nms) if isinstance(nms, Mapping) else set()
+    allowed_nms_keys = {"iou", "classAgnostic", "greedy", "polygon"} if is_quad else {"iou", "classAgnostic", "greedy"}
+    polygon_ok = (not isinstance(nms, Mapping)) or ("polygon" not in nms) or nms.get("polygon") is True
+    if not isinstance(nms, Mapping) or not {"iou", "classAgnostic", "greedy"} <= nms_keys or not nms_keys <= allowed_nms_keys \
             or not _is_number(nms["iou"]) or not 0 < nms["iou"] <= 1 \
-            or not isinstance(nms["classAgnostic"], bool) or nms["greedy"] is not True:
+            or not isinstance(nms["classAgnostic"], bool) or nms["greedy"] is not True or not polygon_ok:
         errors.append("detector.decode.nms must give an iou above 0 and at most 1, classAgnostic and greedy: true")
     if not _is_positive_int(decode["maxProposals"]):
         errors.append("detector.decode.maxProposals must be a whole number above 0")
@@ -560,6 +597,26 @@ def release_errors(doc: Any, root: str | Path) -> list[str]:
     errors += accept_errors(accept)
     if TILTED_RETRY in doc:
         errors += tilted_retry_errors(doc[TILTED_RETRY])
+    if CALIBRATION in doc:
+        cal = doc[CALIBRATION]
+        if not isinstance(cal, Mapping):
+            errors.append("calibration must be a JSON object")
+        else:
+            bad_cal = sorted(set(cal) - set(_CALIBRATION_KEYS))
+            if bad_cal:
+                errors.append(f"calibration has unknown key(s) {bad_cal}")
+            if "tau" in cal and (not _is_number(cal["tau"]) or not 0 < cal["tau"] <= 1):
+                errors.append("calibration.tau must be a number above 0 and at most 1")
+            if "delta" in cal and (not _is_number(cal["delta"]) or not 0 <= cal["delta"] < 1):
+                errors.append("calibration.delta must be a number from 0 to below 1")
+            if "minRawScore" in cal and (not _is_number(cal["minRawScore"]) or not 0 <= cal["minRawScore"] <= 1):
+                errors.append("calibration.minRawScore must be a number from 0 to 1")
+            if "handThreshold" in cal:
+                det_classes = det.get("decode", {}).get("classes") if isinstance(det.get("decode"), Mapping) else None
+                if not isinstance(det_classes, list) or "hand" not in det_classes:
+                    errors.append('calibration.handThreshold requires "hand" in detector.decode.classes')
+                elif not _is_number(cal["handThreshold"]) or not 0 < cal["handThreshold"] < 1:
+                    errors.append("calibration.handThreshold must be a number between 0 and 1")
     hover = doc["hover"]
     if hover.get("selection") not in HOVER_SELECTIONS:
         errors.append(f"hover.selection {hover.get('selection')!r} is not one of {list(HOVER_SELECTIONS)}")
@@ -785,7 +842,14 @@ def compose_release(
         size = {"width": spatial[1], "height": spatial[0]} if all(spatial) else default_detector()["input"]
     if not all(_is_positive_int(size.get(key)) for key in ("width", "height")):
         raise ReleaseError("the settings' detector.input must give a width and a height above 0")
-    det_block = default_detector(size["width"], size["height"])
+    det_out_cols = det_model.output_shape[2] if len(det_model.output_shape) == 3 else None
+    is_quad_model = det_out_cols is not None and det_out_cols >= QUAD_BOX_COLUMNS + 2
+    if is_quad_model:
+        n_cls = det_out_cols - QUAD_BOX_COLUMNS
+        q_classes = QUAD_CLASS_NAMES[:n_cls] if n_cls <= len(QUAD_CLASS_NAMES) else (*QUAD_CLASS_NAMES, *(str(i) for i in range(len(QUAD_CLASS_NAMES), n_cls)))
+        det_block = default_quad_detector(size["width"], size["height"], classes=q_classes)
+    else:
+        det_block = default_detector(size["width"], size["height"])
     det_block["decode"]["inputName"], det_block["decode"]["outputName"] = det_model.input_name, det_model.output_name
     det_block = _merge(det_block, det_over)
     det_version = detector_version or det_block.pop("version", None) or Path(detector).stem
@@ -797,6 +861,11 @@ def compose_release(
         "inputName": rec_model.input_name,
         "outputName": rec_model.output_name,
     }
+    bank_pre = bank_doc.get("preprocessing")
+    if isinstance(bank_pre, Mapping) and bank_pre.get("id") in PREPROCESSING and dict(bank_pre) == PREPROCESSING[bank_pre["id"]]:
+        rec_block["preprocessing"] = dict(bank_pre)
+    elif isinstance(bank_pre, str) and bank_pre in PREPROCESSING:
+        rec_block["preprocessing"] = preprocessing_descriptor(bank_pre)
     rec_block = _merge({**defaults["recognizer"], **rec_block}, settings.get("recognizer", {}))
     rec_version = recognizer_version or rec_block.pop("version", None) or bank_doc.get("model")
     rec_block.pop("version", None)
@@ -822,6 +891,7 @@ def compose_release(
         "hover": _merge(defaults["hover"], settings.get("hover", {})),
         "runtime": _merge(defaults["runtime"], settings.get("runtime", {})),
         **({TILTED_RETRY: _merge(TiltedRetry().to_json(), settings[TILTED_RETRY])} if TILTED_RETRY in settings else {}),
+        **({CALIBRATION: copy.deepcopy(dict(settings[CALIBRATION]))} if CALIBRATION in settings else {}),
     })
 
 

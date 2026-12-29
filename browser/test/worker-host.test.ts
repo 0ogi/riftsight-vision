@@ -638,3 +638,121 @@ describe("a compute frame on a worker host", () => {
     expect(f.frame.core!.status().geometric).toMatchObject({ state: "ready" });
   });
 });
+
+describe("worker host focusOnly, hover-cached, and ambient-step hooks", () => {
+  it("supports focusOnly, tracks:false, hover-cached, and ambient-step over WorkerRequest", async () => {
+    const box2 = { aabb: { x: 110, y: 10, width: 60, height: 84 }, rect: rectOf({ x: 110, y: 10, width: 60, height: 84 }), score: 0.88, cls: 0 };
+    const matrix = new Float32Array(9);
+    for (let r = 0; r < 3; r++) matrix[r * 3 + r] = 1;
+    let detectorCalls = 0;
+    const pipeline = new Pipeline({
+      detector: { lastTimings: null, propose: async () => { detectorCalls += 1; return [box, box2]; } } as unknown as FrameDetector,
+      embedder: { embedBatch: async (_d: Float32Array, n: number) => { const out = new Float32Array(n * 3); for (let i = 0; i < n; i++) out.set([0.7, 0.1, 0.1], i * 3); return out; } },
+      bank: { ids: ["A", "B", "C"], matrix, dim: 3, version: 1, model: "fake", preprocessing: "full128", tau: null },
+      names: new Map([["A", "Alder"], ["B", "Birch"], ["C", "Cedar"]]),
+      accept: { tau: 0.62, delta: 0.05, rotationRetry: true },
+      now: () => 0,
+      minCropPx: 1,
+    });
+    const replies: WorkerReply[] = [];
+    const h = createWorkerHost<FakeDevice>({
+      post: (reply) => replies.push(reply),
+      loadRelease: async () => loadedRelease(pipeline),
+      wasmPaths: "/",
+      voteDevice: async () => null,
+      openStage: async () => { throw new Error("unused"); },
+      releaseDevice: () => {},
+      readBitmap: () => FRAME,
+    });
+    await h.handle({ kind: "load", releaseUrl: "https://x/release.json" });
+
+    // Before first frame, hover-cached reports no-cached-frame cleanly.
+    await h.handle({ kind: "hover-cached", videoTimeSec: 0, envelope: { requestId: 0, mediaTimeSec: 0, generation: 0, videoKey: "v" }, focus: { x: 30, y: 30 } });
+    expect((replies.at(-1) as FrameResult).error).toBe("no-cached-frame");
+
+    // Frame with ambientMode: "recognized-idle" and tracks: false embeds only focused box (box 0), leaving 1 pending ambient face.
+    await h.handle({
+      kind: "frame",
+      bitmap: { width: 200, height: 150, close() {} } as ImageBitmap,
+      videoTimeSec: 1,
+      envelope: { requestId: 1, mediaTimeSec: 1, generation: 0, videoKey: "v" },
+      focus: { x: 30, y: 30 },
+      ambientMode: "recognized-idle",
+      tracks: false,
+      tileMadThreshold: 3,
+    });
+    const r1 = replies.at(-1) as FrameResult;
+    expect(r1.error).toBeUndefined();
+    expect(detectorCalls).toBe(1);
+    expect(r1.analysis!.embeddings).toBe(1);
+    expect(r1.analysis!.pendingAmbient).toBe(1);
+    expect(r1.analysis!.tracks).toEqual({ shown: false, cards: [] });
+
+    // Zero-detector hover-cached switches to box 1 without running detector again.
+    await h.handle({
+      kind: "hover-cached",
+      videoTimeSec: 1,
+      envelope: { requestId: 2, mediaTimeSec: 1, generation: 0, videoKey: "v" },
+      focus: { x: 130, y: 30 },
+      tracks: false,
+    });
+    const r2 = replies.at(-1) as FrameResult;
+    expect(detectorCalls).toBe(1);
+    expect(r2.analysis!.staticSkipped).toBe(true);
+    expect(r2.analysis!.boxes[1]!.face!.cardId).toBe("A");
+    expect(r2.analysis!.pendingAmbient).toBeUndefined();
+
+    // No pending ambient faces remain -> ambient-step answers cleanly with error "no-pending-ambient".
+    await h.handle({ kind: "ambient-step", videoTimeSec: 1, envelope: { requestId: 3, mediaTimeSec: 1, generation: 0, videoKey: "v" } });
+    expect((replies.at(-1) as FrameResult).error).toBe("no-pending-ambient");
+  });
+
+  it("ignores duplicate loads by default, and reuses modelCache + release/spatial caches when reload: true", async () => {
+    const loadCalls: Array<{ url: string; hasModelCache: boolean }> = [];
+    const spatialCalls: string[] = [];
+    const replies: WorkerReply[] = [];
+    const fakeSpatial = { stage: { config: { reorder: true } } as never, bytes: 512, mode: "range" as const };
+    const h = createWorkerHost<FakeDevice>({
+      post: (reply) => replies.push(reply),
+      loadRelease: async (url, opts) => {
+        loadCalls.push({ url, hasModelCache: opts.modelCache !== undefined });
+        const rel = loadedRelease(makePipeline());
+        rel.release.game = url.includes("game-b") ? "game-b" : "game-a";
+        rel.stageInputs.bankSha256 = url.includes("game-b") ? "b".repeat(64) : "a".repeat(64);
+        return rel;
+      },
+      wasmPaths: "/",
+      voteDevice: async () => null,
+      openStage: async () => { throw new Error("unused"); },
+      openSpatial: async (_loaded, url) => {
+        spatialCalls.push(url);
+        return fakeSpatial;
+      },
+      releaseDevice: () => {},
+      readBitmap: () => FRAME,
+    });
+
+    // Initial load + duplicate load without reload: true -> second is ignored.
+    await h.handle({ kind: "load", releaseUrl: "https://x/game-a/release.json", spatialUrl: "https://x/game-a/spatial.json", reload: true });
+    await h.handle({ kind: "load", releaseUrl: "https://x/game-b/release.json" });
+    expect(loadCalls).toEqual([{ url: "https://x/game-a/release.json", hasModelCache: true }]);
+    expect(spatialCalls).toEqual(["https://x/game-a/spatial.json"]);
+
+    // Switch to Game B with reload: true -> loads Game B with the same modelCache and opens its spatial stage.
+    await h.handle({ kind: "load", releaseUrl: "https://x/game-b/release.json", spatialUrl: "https://x/game-b/spatial.json", reload: true });
+    expect(loadCalls).toEqual([
+      { url: "https://x/game-a/release.json", hasModelCache: true },
+      { url: "https://x/game-b/release.json", hasModelCache: true },
+    ]);
+    expect(spatialCalls).toEqual(["https://x/game-a/spatial.json", "https://x/game-b/spatial.json"]);
+
+    // Switch back to Game A -> served straight from releaseCache + spatialCache with zero extra loads!
+    const beforeReplies = replies.length;
+    await h.handle({ kind: "load", releaseUrl: "https://x/game-a/release.json", spatialUrl: "https://x/game-a/spatial.json", reload: true });
+    expect(loadCalls).toHaveLength(2);
+    expect(spatialCalls).toHaveLength(2);
+    const recent = replies.slice(beforeReplies);
+    expect(recent.find((r) => r.kind === "release-status")).toMatchObject({ ok: true, release: { game: "game-a" } });
+    expect(recent.find((r) => r.kind === "spatial-status")).toMatchObject({ state: "ready", bytes: 512, mode: "range" });
+  });
+});

@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -13,7 +14,7 @@ import numpy as np
 
 from cardvision.core.bank import load_bank
 from cardvision.core.catalog import Catalog
-from cardvision.core.onnx import DEFAULT_PROVIDERS, Preprocess, create_session, output_width, run_batched
+from cardvision.core.onnx import DEFAULT_PROVIDERS, Preprocess, create_session, output_width, run_batched, run_batched_with_spatial
 from cardvision.core.preprocess import CONTRACTS, FULL128, preprocessor, rot4
 from cardvision.recognize.accept import NAMED, NOTHING, AcceptRule, Choice, choose_look
 from cardvision.recognize.crops import Box
@@ -33,10 +34,12 @@ if TYPE_CHECKING:
     import onnxruntime as ort
 
     from cardvision.geometric.stage import GeometricOutcome, GeometricStage
+    from cardvision.spatial.stage import SpatialOutcome, SpatialStage
 
 # How many candidates a recognition carries beside the decision, for people to look at.
 CANDIDATE_ROWS = 5
 CANDIDATE_NAMES = 3
+DEFAULT_ALLOWLIST_BOOST = 0.06
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,9 @@ class Candidate:
     card_id: str
     name: str
     similarity: float
+    margin: float | None = None
+    raw_similarity: float | None = None
+    boost_delta: float | None = None
 
 
 @dataclass(frozen=True)
@@ -87,7 +93,8 @@ class Recognition:
     accepted: bool
     rows: tuple[Candidate, ...] = ()
     names: tuple[Candidate, ...] = ()
-    geometric: GeometricOutcome | None = None
+    top_k: tuple[Candidate, ...] | None = None
+    geometric: GeometricOutcome | SpatialOutcome | None = None
     tilted: TiltedOutcome | None = None
 
     @property
@@ -143,8 +150,11 @@ class Recognizer:
         preprocess: Preprocess | None = None,
         identities: Mapping[str, str] | None = None,
         geometric: GeometricStage | None = None,
+        spatial: SpatialStage | None = None,
         tilted: TiltedRetry | None = None,
     ) -> None:
+        if geometric is not None and spatial is not None:
+            raise ValueError("Recognizer accepts geometric or spatial verification, not both at once")
         rows = np.asarray(rows, dtype=np.float32)
         if rows.ndim != 2 or len(rows) != len(ids) or len(ids) == 0:
             raise ValueError(f"expected a non-empty bank with one row per id: {len(ids)} ids, rows of shape {rows.shape}")
@@ -158,10 +168,13 @@ class Recognizer:
         self.ids = list(ids)
         self.rule = rule
         self.preprocess = preprocess if preprocess is not None else preprocessor(FULL128)
-        self.column_identity = identity_columns(self.ids, names if identities is None else identities)
+        id_map = names if identities is None else identities
+        self.column_identity = identity_columns(self.ids, id_map)
+        self._identity_keys = [id_map[card_id] for card_id in self.ids]
         self._names = [names[card_id] for card_id in self.ids]
         self._bank_t = bank_transposed(rows)
         self.geometric = geometric
+        self.spatial = spatial
         self.tilted = tilted
         self._columns: dict[str, list[int]] = {}
         for column, card_id in enumerate(self.ids):
@@ -178,6 +191,7 @@ class Recognizer:
         contract: str | None = None,
         providers: Sequence[str] = DEFAULT_PROVIDERS,
         geometric: GeometricStage | None = None,
+        spatial: SpatialStage | None = None,
         identities: Mapping[str, str] | None = None,
         tilted: TiltedRetry | None = None,
     ) -> Recognizer:
@@ -198,28 +212,207 @@ class Recognizer:
         session = create_session(model_path, providers=providers)
         identities = catalog.identities() if identities is None else {**catalog.identities(), **identities}
         return cls(session, ids, rows, catalog.names(), rule, preprocessor(contract), identities, geometric=geometric,
-                   tilted=tilted)
+                   spatial=spatial, tilted=tilted)
 
-    def _candidate(self, column: int, row: np.ndarray) -> Candidate:
-        return Candidate(card_id=self.ids[column], name=self._names[column], similarity=float(row[column]))
+    def _candidate(
+        self,
+        column: int,
+        row: np.ndarray,
+        *,
+        margin: float | None = None,
+        raw_similarity: float | None = None,
+        boost_delta: float | None = None,
+    ) -> Candidate:
+        return Candidate(
+            card_id=self.ids[column],
+            name=self._names[column],
+            similarity=float(row[column]),
+            margin=margin,
+            raw_similarity=raw_similarity,
+            boost_delta=boost_delta,
+        )
 
-    def _turned_rows(self, tensors: Sequence[np.ndarray], which: Sequence[int]) -> np.ndarray:
+    def _turned_rows(
+        self, tensors: Sequence[np.ndarray], which: Sequence[int]
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         """Similarities of the three turned looks of ``tensors[i]`` for each ``i`` in ``which``, as
-        ``(len(which), 3, N)``. The turned tensors are embedded in one batch, in that order."""
+        ``(len(which), 3, N)``. When ``self.spatial`` is set, also returns ``(len(which), 3, C, H, W)``
+        spatial maps from the same single forward pass."""
         if not which:
-            return np.zeros((0, 3, self._bank_t.shape[1]))
+            return np.zeros((0, 3, self._bank_t.shape[1])), None
         turned = [look for i in which for look in rot4(tensors[i])[1:]]
+        if self.spatial is not None:
+            flat, sp_flat = run_batched_with_spatial(self.session, turned)
+            sp_shaped = sp_flat.reshape(len(which), 3, *sp_flat.shape[1:])
+            return similarities(flat.reshape(len(which), 3, flat.shape[-1]), self._bank_t), sp_shaped
         flat = run_batched(self.session, turned)
-        return similarities(flat.reshape(len(which), 3, flat.shape[-1]), self._bank_t)
+        return similarities(flat.reshape(len(which), 3, flat.shape[-1]), self._bank_t), None
 
-    def _recognition(self, choice: Choice, row: np.ndarray | None = None, first: bool = False) -> Recognition:
+    def _allowlist_mask(
+        self,
+        allowlist: Collection[str],
+        *,
+        expand_identity_groups: bool = True,
+    ) -> np.ndarray:
+        """Boolean mask over bank columns matched by ``allowlist`` (optionally expanded by identity)."""
+        allowed_set = set(allowlist)
+        if not allowed_set:
+            return np.zeros(len(self.ids), dtype=bool)
+        if not expand_identity_groups:
+            return np.array([cid in allowed_set for cid in self.ids], dtype=bool)
+        direct = np.array(
+            [(cid in allowed_set) or (ikey in allowed_set) for cid, ikey in zip(self.ids, self._identity_keys)],
+            dtype=bool,
+        )
+        if not direct.any():
+            return direct
+        allowed_idents = set(int(i) for i in self.column_identity[direct])
+        return np.array([int(i) in allowed_idents for i in self.column_identity], dtype=bool)
+
+    def _apply_allowlist(
+        self,
+        rows: np.ndarray,
+        allowlist: Collection[str] | None,
+        *,
+        expand_identity_groups: bool = True,
+        allowlist_mode: str = "filter",
+        allowlist_boost: float = DEFAULT_ALLOWLIST_BOOST,
+    ) -> np.ndarray:
+        """Apply ``"filter"`` (-inf mask) or ``"boost"`` (+prior) to similarity rows."""
+        if allowlist is None:
+            return rows
+        if allowlist_mode not in ("filter", "boost"):
+            raise ValueError(f"allowlist_mode must be 'filter' or 'boost', got {allowlist_mode!r}")
+        if not math.isfinite(allowlist_boost) or allowlist_boost < 0:
+            raise ValueError(f"allowlist_boost must be finite and >= 0, got {allowlist_boost!r}")
+        mask = self._allowlist_mask(allowlist, expand_identity_groups=expand_identity_groups)
+        out = np.array(rows, dtype=np.float64, copy=True)
+        if allowlist_mode == "filter":
+            out[..., ~mask] = -np.inf
+        elif mask.any() and allowlist_boost > 0:
+            out[..., mask] += allowlist_boost
+        return out
+
+    def _boost_context(
+        self,
+        allowlist: Collection[str] | None,
+        *,
+        expand_identity_groups: bool = True,
+        allowlist_mode: str = "filter",
+        allowlist_boost: float = DEFAULT_ALLOWLIST_BOOST,
+    ) -> tuple[np.ndarray, float] | None:
+        """Return ``(mask, boost)`` when boost mode applies a non-zero prior, else ``None``."""
+        if allowlist is None or allowlist_mode != "boost" or not (math.isfinite(allowlist_boost) and allowlist_boost > 0):
+            return None
+        mask = self._allowlist_mask(allowlist, expand_identity_groups=expand_identity_groups)
+        return (mask, float(allowlist_boost)) if mask.any() else None
+
+    def _top_k_candidates(
+        self,
+        row: np.ndarray,
+        k: int,
+        *,
+        boost_context: tuple[np.ndarray, float] | None = None,
+    ) -> tuple[Candidate, ...]:
+        if k <= 0:
+            return ()
+        cols = best_identities(row, self.column_identity, k + 1)
+        count = min(k, len(cols))
+        out: list[Candidate] = []
+        for idx in range(count):
+            col = cols[idx]
+            sim = float(row[col])
+            next_sim = float(row[cols[idx + 1]]) if idx + 1 < len(cols) else None
+            margin = (sim - next_sim) if next_sim is not None else 0.0
+            raw_sim: float | None = None
+            boost_delta: float | None = None
+            if boost_context is not None and bool(boost_context[0][col]):
+                boost_delta = boost_context[1]
+                raw_sim = sim - boost_delta
+            out.append(self._candidate(col, row, margin=margin, raw_similarity=raw_sim, boost_delta=boost_delta))
+        return tuple(out)
+
+    def score_rows(
+        self,
+        crops: Sequence[np.ndarray],
+        *,
+        allowlist: Collection[str] | None = None,
+        expand_identity_groups: bool = True,
+        allowlist_mode: str = "filter",
+        allowlist_boost: float = DEFAULT_ALLOWLIST_BOOST,
+    ) -> np.ndarray:
+        """Compute upright similarity rows ``(len(crops), N)`` honoring optional ``allowlist``."""
+        if len(crops) == 0:
+            return np.zeros((0, self._bank_t.shape[1]), dtype=np.float64)
+        tensors = [self.preprocess(crop) for crop in crops]
+        raw = similarities(run_batched(self.session, tensors), self._bank_t)
+        return self._apply_allowlist(
+            raw,
+            allowlist,
+            expand_identity_groups=expand_identity_groups,
+            allowlist_mode=allowlist_mode,
+            allowlist_boost=allowlist_boost,
+        )
+
+    def top_k(
+        self,
+        crops: Sequence[np.ndarray],
+        k: int = 5,
+        *,
+        allowlist: Collection[str] | None = None,
+        expand_identity_groups: bool = True,
+        allowlist_mode: str = "filter",
+        allowlist_boost: float = DEFAULT_ALLOWLIST_BOOST,
+    ) -> list[tuple[Candidate, ...]]:
+        """Return up to ``k`` distinct-identity candidates per upright crop."""
+        rows = self.score_rows(
+            crops,
+            allowlist=allowlist,
+            expand_identity_groups=expand_identity_groups,
+            allowlist_mode=allowlist_mode,
+            allowlist_boost=allowlist_boost,
+        )
+        boost_ctx = self._boost_context(
+            allowlist,
+            expand_identity_groups=expand_identity_groups,
+            allowlist_mode=allowlist_mode,
+            allowlist_boost=allowlist_boost,
+        )
+        return [self._top_k_candidates(row, k, boost_context=boost_ctx) for row in rows]
+
+    def _recognition(
+        self,
+        choice: Choice,
+        row: np.ndarray | None = None,
+        first: bool = False,
+        *,
+        top_k: int | None = None,
+        boost_context: tuple[np.ndarray, float] | None = None,
+    ) -> Recognition:
         """The ``Recognition`` of a crop whose look was chosen. ``row`` is the chosen look's
         similarities, for the candidates; without it the result carries none. With ``first``
         the chosen top row leads both candidate lists even where ``row`` ranks another higher
         (the accept booster keeps its answer whatever the fused scores of other cards)."""
         top = choice.look.top
+        if top < 0:
+            return Recognition(
+                name=None,
+                card_id=None,
+                top_id="",
+                top_name="",
+                similarity=NO_OTHER_IDENTITY,
+                margin=0.0,
+                look=choice.orientation,
+                retried=choice.retried,
+                tau_passed=False,
+                accepted=False,
+                rows=(),
+                names=(),
+                top_k=() if (top_k is not None and top_k > 0) else None,
+            )
         rows: tuple[Candidate, ...] = ()
         names: tuple[Candidate, ...] = ()
+        top_k_out: tuple[Candidate, ...] | None = None
         if row is not None:
             columns = best_rows(row, CANDIDATE_ROWS)
             leaders = best_identities(row, self.column_identity, CANDIDATE_NAMES)
@@ -229,6 +422,8 @@ class Recognizer:
                                   if self.column_identity[c] != self.column_identity[top]]][:CANDIDATE_NAMES]
             rows = tuple(self._candidate(c, row) for c in columns)
             names = tuple(self._candidate(c, row) for c in leaders)
+            if top_k is not None and top_k > 0:
+                top_k_out = self._top_k_candidates(row, top_k, boost_context=boost_context)
         return Recognition(
             name=self._names[top] if choice.accepted else None,
             card_id=self.ids[top] if choice.accepted else None,
@@ -242,11 +437,19 @@ class Recognizer:
             accepted=choice.accepted,
             rows=rows,
             names=names,
+            top_k=top_k_out,
         )
 
     def recognize(self, crops: Sequence[np.ndarray], source_type: str | None = None, *,
                   frame: np.ndarray | None = None, boxes: Sequence[Box] | None = None,
-                  tilted: bool = True) -> list[Recognition]:
+                  tilted: bool = True,
+                  allowlist: Collection[str] | None = None,
+                  expand_identity_groups: bool = True,
+                  allowlist_mode: str = "filter",
+                  allowlist_boost: float = DEFAULT_ALLOWLIST_BOOST,
+                  top_k: int | None = None,
+                  face_geoms: Sequence[tuple[Box, Any]] | None = None,
+                  occluders: Sequence[tuple[Box, Any]] | None = None) -> list[Recognition]:
         """One ``Recognition`` per ``(H, W, 3)`` uint8 RGB crop.
 
         ``source_type`` is the kind of footage the crops come from (a manifest's
@@ -260,6 +463,11 @@ class Recognizer:
         are applied to the preprocessed tensor, not to the crop. A rule whose ``rotation_retry``
         is false skips the second batch: every crop is judged on its upright look alone.
 
+        With ``allowlist`` given, scoring is restricted (``allowlist_mode="filter"``) or
+        prioritized (``allowlist_mode="boost"`` by ``allowlist_boost``) to the allowed card ids
+        (expanded across identity groups when ``expand_identity_groups=True``). With ``top_k``,
+        each ``Recognition`` carries up to ``top_k`` distinct-identity candidates in ``top_k``.
+
         With the tilted retry on (``self.tilted``), ``frame`` the ``(H, W, 3)`` uint8 RGB frame the
         crops were cut from and ``boxes`` their unrounded ``(x, y, width, height)`` boxes in it,
         every crop still not accepted after that is retried (``_tilted_retry``). ``tilted`` false
@@ -270,14 +478,42 @@ class Recognizer:
             return []
         if frame is not None and (boxes is None or len(boxes) != len(crops)):
             raise ValueError("recognize: a frame needs one box per crop")
+        if face_geoms is not None and len(face_geoms) != len(crops):
+            raise ValueError("recognize: face_geoms must match the number of crops")
         tensors = [self.preprocess(crop) for crop in crops]
-        upright_rows = similarities(run_batched(self.session, tensors), self._bank_t)
+        upright_spatial: np.ndarray | None = None
+        if self.spatial is not None:
+            upright_embs, upright_spatial = run_batched_with_spatial(self.session, tensors)
+            upright_rows = similarities(upright_embs, self._bank_t)
+        else:
+            upright_rows = similarities(run_batched(self.session, tensors), self._bank_t)
+        upright_rows = self._apply_allowlist(
+            upright_rows,
+            allowlist,
+            expand_identity_groups=expand_identity_groups,
+            allowlist_mode=allowlist_mode,
+            allowlist_boost=allowlist_boost,
+        )
         uprights = [score_look(row, self.column_identity) for row in upright_rows]
 
         retry = [i for i, look in enumerate(uprights) if not self.rule.accepts(look)] if self.rule.rotation_retry else []
         slot = {i: j for j, i in enumerate(retry)}
-        turned_rows = self._turned_rows(tensors, retry)
+        turned_rows, turned_spatial = self._turned_rows(tensors, retry)
+        if len(retry) > 0:
+            turned_rows = self._apply_allowlist(
+                turned_rows,
+                allowlist,
+                expand_identity_groups=expand_identity_groups,
+                allowlist_mode=allowlist_mode,
+                allowlist_boost=allowlist_boost,
+            )
 
+        boost_ctx = self._boost_context(
+            allowlist,
+            expand_identity_groups=expand_identity_groups,
+            allowlist_mode=allowlist_mode,
+            allowlist_boost=allowlist_boost,
+        )
         results = []
         for i, upright in enumerate(uprights):
             def rotations(i: int = i) -> list[Look]:
@@ -285,24 +521,69 @@ class Recognizer:
 
             choice = choose_look(upright, rotations, self.rule)
             row = upright_rows[i] if choice.orientation == 0 else turned_rows[slot[i]][choice.orientation - 1]
-            if self.geometric is None or not self.geometric.applies(source_type, choice.accepted):
-                results.append(self._recognition(choice, row))
+            if choice.look.top >= 0 and self.spatial is not None and self.spatial.applies(source_type, choice.accepted):
+                sp_map = (
+                    upright_spatial[i]
+                    if choice.orientation == 0
+                    else turned_spatial[slot[i]][choice.orientation - 1]
+                )
+                vis_mask: np.ndarray | None = None
+                if occluders and face_geoms is not None:
+                    from cardvision.spatial.mask import compute_hand_visibility_mask
+
+                    f_box, f_quad = face_geoms[i]
+                    vis_mask = compute_hand_visibility_mask(
+                        f_box,
+                        occluders,
+                        int(sp_map.shape[1]),
+                        int(sp_map.shape[2]),
+                        face_quad=f_quad,
+                        orientation=choice.orientation,
+                    )
+                results.append(
+                    self._spatial_recognition(
+                        choice,
+                        row,
+                        sp_map,
+                        visibility_mask=vis_mask,
+                        top_k=top_k,
+                        boost_context=boost_ctx,
+                    )
+                )
+            elif choice.look.top >= 0 and self.geometric is not None and self.geometric.applies(source_type, choice.accepted):
+                results.append(self._geometric_recognition(choice, row, crops[i], top_k=top_k, boost_context=boost_ctx))
             else:
-                results.append(self._geometric_recognition(choice, row, crops[i]))
+                results.append(self._recognition(choice, row, top_k=top_k, boost_context=boost_ctx))
         if self.tilted is not None and tilted and frame is not None:
-            results = self._tilted_retry(results, crops, frame, boxes)
+            results = self._tilted_retry(
+                results,
+                crops,
+                frame,
+                boxes,
+                allowlist=allowlist,
+                expand_identity_groups=expand_identity_groups,
+                allowlist_mode=allowlist_mode,
+                allowlist_boost=allowlist_boost,
+                top_k=top_k,
+                boost_context=boost_ctx,
+            )
         return results
 
-    def _tilted_retry(self, results: list[Recognition], crops: Sequence[np.ndarray], frame: np.ndarray,
-                      boxes: Sequence[Box]) -> list[Recognition]:
-        """``results`` after the tilted retry of every crop that is not accepted.
-
-        Each such crop's straightened rectangles (``tilted_rects``) are embedded in one batch, each
-        at the crop's chosen look: the look with the highest score among those computed, which is
-        the look its recognition reports. A rectangle whose look the accept rule accepts may name
-        the card: the one with the highest score, the earlier scale on equal scores. A geometric
-        stage's findings stay on the recognition either way.
-        """
+    def _tilted_retry(
+        self,
+        results: list[Recognition],
+        crops: Sequence[np.ndarray],
+        frame: np.ndarray,
+        boxes: Sequence[Box],
+        *,
+        allowlist: Collection[str] | None = None,
+        expand_identity_groups: bool = True,
+        allowlist_mode: str = "filter",
+        allowlist_boost: float = DEFAULT_ALLOWLIST_BOOST,
+        top_k: int | None = None,
+        boost_context: tuple[np.ndarray, float] | None = None,
+    ) -> list[Recognition]:
+        """``results`` after the tilted retry of every crop that is not accepted."""
         settings = self.tilted
         assert settings is not None
         which = [i for i, found in enumerate(results) if not found.accepted]
@@ -314,7 +595,13 @@ class Recognizer:
         for i in which:
             tilts[i], rects = tilted_rects(frame, boxes[i], crops[i], scales)
             tensors.extend(rot4(self.preprocess(rect))[results[i].look] for rect in rects)
-        rows = similarities(run_batched(self.session, tensors), self._bank_t)
+        rows = self._apply_allowlist(
+            similarities(run_batched(self.session, tensors), self._bank_t),
+            allowlist,
+            expand_identity_groups=expand_identity_groups,
+            allowlist_mode=allowlist_mode,
+            allowlist_boost=allowlist_boost,
+        )
         out = list(results)
         for j, i in enumerate(which):
             before = out[i]
@@ -332,39 +619,40 @@ class Recognizer:
             q, look, row = best
             choice = Choice(orientation=before.look, look=look, retried=before.retried, tau_passed=True, accepted=True)
             out[i] = dataclasses.replace(
-                self._recognition(choice, row), geometric=before.geometric,
+                self._recognition(choice, row, top_k=top_k, boost_context=boost_context), geometric=before.geometric,
                 tilted=TiltedOutcome(tilt=tilts[i], scale=scales[q], top_id=before.top_id,
                                      similarity=before.similarity, margin=before.margin))
         return out
 
-    def _geometric_recognition(self, choice: Choice, row: np.ndarray, crop: np.ndarray) -> Recognition:
-        """The ``Recognition`` of a crop when a geometric stage verifies its candidates.
-
-        The orientation rule has already chosen a look, on the cosines alone. The stage is
-        given the crop and that look's ranking of the cards (each card by its best row); each
-        verified card's rows are then moved by the difference between its fused score and its
-        cosine. With ``fusion.reorder`` the best fused row names the crop. Without it (the
-        accept booster) the identity of the chosen look's best row stays the answer: the crop is
-        named by that identity's best fused row, which may be another printing than the cosine's
-        best, and its margin is taken over the best fused row of any other identity. The accept
-        rule judges the fused score and margin.
-        """
-        before = self._recognition(choice, row)
-        order = np.argsort(-row, kind="stable")
+    def _geometric_recognition(
+        self,
+        choice: Choice,
+        row: np.ndarray,
+        crop: np.ndarray,
+        *,
+        top_k: int | None = None,
+        boost_context: tuple[np.ndarray, float] | None = None,
+    ) -> Recognition:
+        """The ``Recognition`` of a crop when a geometric stage verifies its candidates."""
+        before = self._recognition(choice, row, top_k=top_k, boost_context=boost_context)
+        order = [int(c) for c in np.argsort(-row, kind="stable") if np.isfinite(row[c])]
         ranked = list(dict.fromkeys(self.ids[column] for column in order))
         best = {card_id: float(row[self._columns[card_id]].max()) for card_id in ranked}
         result = self.geometric.verify(crop, [(card_id, best[card_id]) for card_id in ranked], known=self._columns)
         fused = np.array(row, dtype=np.float64, copy=True)
         for found in result.candidates:
             for column in self._columns[found.card_id]:
-                fused[column] += found.fused - found.cosine
+                if np.isfinite(fused[column]):
+                    fused[column] += found.fused - found.cosine
         if self.geometric.config["fusion"]["reorder"]:
             look = score_look(fused, self.column_identity)
         else:
-            same = self.column_identity == self.column_identity[choice.look.top]
+            finite = np.isfinite(fused)
+            same = finite & (self.column_identity == self.column_identity[choice.look.top])
             masked = np.where(same, fused, -np.inf)
             top = int(np.argmax(masked))
-            other = float(fused[~same].max()) if (~same).any() else NO_OTHER_IDENTITY
+            other_mask = finite & (~same)
+            other = float(fused[other_mask].max()) if other_mask.any() else NO_OTHER_IDENTITY
             look = Look(top=top, score=float(fused[top]), margin=float(fused[top]) - other)
         fused_choice = Choice(orientation=choice.orientation, look=look, retried=choice.retried,
                               tau_passed=self.rule.passes_tau(look), accepted=self.rule.accepts(look))
@@ -372,7 +660,183 @@ class Recognizer:
 
         outcome = GeometricOutcome(top_id=before.top_id, similarity=before.similarity, margin=before.margin,
                                    accepted=before.accepted, result=result)
-        return dataclasses.replace(self._recognition(fused_choice, fused, first=True), geometric=outcome)
+        return dataclasses.replace(
+            self._recognition(fused_choice, fused, first=True, top_k=top_k, boost_context=boost_context),
+            geometric=outcome,
+        )
+
+    def _fuse_spatial_look(
+        self,
+        raw_look: Look,
+        row: np.ndarray,
+        spatial_chw: np.ndarray,
+        *,
+        visibility_mask: np.ndarray | None = None,
+    ) -> tuple[Look, np.ndarray, Any]:
+        """Compute the fused look, fused similarity row and stage result for one look."""
+        assert self.spatial is not None
+        order = [int(c) for c in np.argsort(-row, kind="stable") if np.isfinite(row[c])]
+        ranked = list(dict.fromkeys(self.ids[column] for column in order))
+        best = {card_id: float(row[self._columns[card_id]].max()) for card_id in ranked}
+        result = self.spatial.verify_features(
+            spatial_chw,
+            [(card_id, best[card_id]) for card_id in ranked],
+            visibility_mask=visibility_mask,
+        )
+        fused = np.array(row, dtype=np.float64, copy=True)
+        for found in result.candidates:
+            for column in self._columns[found.card_id]:
+                if np.isfinite(fused[column]):
+                    fused[column] += found.fused - found.cosine
+        if self.spatial.config.reorder:
+            look = score_look(fused, self.column_identity)
+        else:
+            finite = np.isfinite(fused)
+            same = finite & (self.column_identity == self.column_identity[raw_look.top])
+            masked = np.where(same, fused, -np.inf)
+            top = int(np.argmax(masked))
+            other_mask = finite & (~same)
+            other = float(fused[other_mask].max()) if other_mask.any() else NO_OTHER_IDENTITY
+            look = Look(top=top, score=float(fused[top]), margin=float(fused[top]) - other)
+        return look, fused, result
+
+    def _spatial_recognition(
+        self,
+        choice: Choice,
+        row: np.ndarray,
+        spatial_chw: np.ndarray,
+        *,
+        visibility_mask: np.ndarray | None = None,
+        top_k: int | None = None,
+        boost_context: tuple[np.ndarray, float] | None = None,
+    ) -> Recognition:
+        """Fuse ``SpatialStage`` local-neighborhood MaxSim evidence into the chosen look's scores."""
+        assert self.spatial is not None
+        before = self._recognition(choice, row, top_k=top_k, boost_context=boost_context)
+        look, fused, result = self._fuse_spatial_look(choice.look, row, spatial_chw, visibility_mask=visibility_mask)
+        fused_choice = Choice(orientation=choice.orientation, look=look, retried=choice.retried,
+                              tau_passed=self.rule.passes_tau(look), accepted=self.rule.accepts(look))
+        from cardvision.spatial.stage import SpatialOutcome
+
+        outcome = SpatialOutcome(top_id=before.top_id, similarity=before.similarity, margin=before.margin,
+                                 accepted=before.accepted, result=result)
+        return dataclasses.replace(
+            self._recognition(fused_choice, fused, first=True, top_k=top_k, boost_context=boost_context),
+            geometric=outcome,
+        )
+
+    def spatial_looks(
+        self,
+        crops: Sequence[np.ndarray],
+        *,
+        source_type: str | None = None,
+        face_geoms: Sequence[tuple[Box, Any]] | None = None,
+        occluders: Sequence[tuple[Box, Any]] | None = None,
+    ) -> list[tuple[tuple[Look, ...], tuple[Look | None, ...] | None]]:
+        """The raw and spatially-fused looks of each crop, upright first, before any threshold.
+
+        Like ``looks``, this runs the recognizer and spatial stage once per crop so that
+        ``decide_spatial`` can score any number of ``(tau, delta)`` pairs with the same
+        results as ``recognize``. When the spatial stage's source gate excludes
+        ``source_type``, the fused entry is ``None`` and spatial verification is skipped.
+        """
+        if self.geometric is not None:
+            raise ValueError("Recognizer.spatial_looks works without a geometric stage")
+        if self.tilted is not None:
+            raise ValueError("Recognizer.spatial_looks works without the tilted retry")
+        if self.spatial is None:
+            raise ValueError("Recognizer.spatial_looks needs a spatial stage; use looks without one")
+        if face_geoms is not None and len(face_geoms) != len(crops):
+            raise ValueError("spatial_looks: face_geoms must match the number of crops")
+        if len(crops) == 0:
+            return []
+
+        tensors = [self.preprocess(crop) for crop in crops]
+        run_spatial = self.spatial.applies(source_type, accepted=False)
+        if run_spatial:
+            upright_embs, upright_spatial = run_batched_with_spatial(self.session, tensors)
+            upright_rows = similarities(upright_embs, self._bank_t)
+        else:
+            upright_spatial = None
+            upright_rows = similarities(run_batched(self.session, tensors), self._bank_t)
+        uprights = [score_look(row, self.column_identity) for row in upright_rows]
+
+        if self.rule.rotation_retry:
+            turned_rows, turned_spatial = self._turned_rows(tensors, range(len(tensors)))
+        else:
+            turned_rows, turned_spatial = None, None
+
+        from cardvision.spatial.mask import compute_hand_visibility_mask
+
+        out: list[tuple[tuple[Look, ...], tuple[Look | None, ...] | None]] = []
+        for i, upright in enumerate(uprights):
+            if self.rule.rotation_retry and turned_rows is not None:
+                rows_i = (upright_rows[i], turned_rows[i][0], turned_rows[i][1], turned_rows[i][2])
+                raw_i = (upright, *(score_look(r, self.column_identity) for r in turned_rows[i]))
+            else:
+                rows_i = (upright_rows[i],)
+                raw_i = (upright,)
+            if not run_spatial or upright_spatial is None:
+                out.append((raw_i, None))
+                continue
+            sp_maps_i = (
+                (upright_spatial[i], turned_spatial[i][0], turned_spatial[i][1], turned_spatial[i][2])
+                if self.rule.rotation_retry and turned_spatial is not None
+                else (upright_spatial[i],)
+            )
+            fused_i: list[Look | None] = []
+            for orientation, (raw_lk, row, sp_map) in enumerate(zip(raw_i, rows_i, sp_maps_i)):
+                if raw_lk.top < 0:
+                    fused_i.append(None)
+                    continue
+                vis_mask: np.ndarray | None = None
+                if occluders and face_geoms is not None:
+                    f_box, f_quad = face_geoms[i]
+                    vis_mask = compute_hand_visibility_mask(
+                        f_box,
+                        occluders,
+                        int(sp_map.shape[1]),
+                        int(sp_map.shape[2]),
+                        face_quad=f_quad,
+                        orientation=orientation,
+                    )
+                fused_lk, _, _ = self._fuse_spatial_look(raw_lk, row, sp_map, visibility_mask=vis_mask)
+                fused_i.append(fused_lk)
+            out.append((raw_i, tuple(fused_i)))
+        return out
+
+    def decide_spatial(
+        self,
+        raw_looks: Sequence[Look],
+        fused_looks: Sequence[Look | None] | None,
+        rule: AcceptRule | None = None,
+        *,
+        source_type: str | None = None,
+    ) -> Recognition:
+        """What ``recognize`` concludes about a crop with precomputed raw and spatially-fused
+        looks under ``rule`` (this recognizer's own when omitted).
+
+        Mirrors ``recognize``: ``choose_look`` picks the orientation and raw acceptance on
+        ``raw_looks``; if the spatial stage's gate applies (checking ``source_type`` and
+        ``belowAccept`` against the raw acceptance), the precomputed fused look for that
+        orientation is evaluated under ``rule``. The result carries no candidates.
+        """
+        if self.geometric is not None or self.tilted is not None or self.spatial is None:
+            raise ValueError("Recognizer.decide_spatial needs a spatial stage without geometric or tilted stages")
+        active = self.rule if rule is None else rule
+        choice = choose_look(raw_looks[0], lambda: raw_looks[1:], active)
+        if choice.look.top >= 0 and fused_looks is not None and self.spatial.applies(source_type, choice.accepted):
+            fused_look = fused_looks[choice.orientation]
+            if fused_look is not None:
+                fused_choice = Choice(
+                    orientation=choice.orientation,
+                    look=fused_look,
+                    retried=choice.retried,
+                    tau_passed=active.passes_tau(fused_look),
+                    accepted=active.accepts(fused_look),
+                )
+                return self._recognition(fused_choice, first=True)
+        return self._recognition(choice)
 
     def looks(self, crops: Sequence[np.ndarray]) -> list[tuple[Look, ...]]:
         """The looks of each ``(H, W, 3)`` uint8 RGB crop, upright first, before any threshold.
@@ -396,7 +860,7 @@ class Recognizer:
         uprights = [score_look(row, self.column_identity) for row in upright_rows]
         if not self.rule.rotation_retry:
             return [(upright,) for upright in uprights]
-        turned_rows = self._turned_rows(tensors, range(len(tensors)))
+        turned_rows, _ = self._turned_rows(tensors, range(len(tensors)))
         return [(upright, *(score_look(row, self.column_identity) for row in turned))
                 for upright, turned in zip(uprights, turned_rows)]
 
@@ -415,6 +879,9 @@ class Recognizer:
     def _refuse_geometric(self, method: str) -> None:
         if self.geometric is not None:
             raise ValueError(f"Recognizer.{method} works on looks alone, and the geometric stage needs the crop: "
+                             "use recognize, or a recognizer without the stage")
+        if self.spatial is not None:
+            raise ValueError(f"Recognizer.{method} works on looks alone, and the spatial stage needs the crop: "
                              "use recognize, or a recognizer without the stage")
         if self.tilted is not None:
             raise ValueError(f"Recognizer.{method} works on looks alone, and the tilted retry needs the frame: "

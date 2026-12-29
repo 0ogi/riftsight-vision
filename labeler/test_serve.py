@@ -247,6 +247,57 @@ class Fixture(unittest.TestCase):
         self.assertEqual((saved["outcome"], saved["identity"]), ("card", "TOY-NEW"))
         self.assertEqual(self.get("/api/labels/vidA")[1]["frames"][0]["targets"][0]["identity"], "TOY-NEW")
 
+    def test_a_label_file_that_cannot_be_written_is_answered_with_the_reason(self):
+        self.config("lab-full", mode="corner")
+        self.post("/api/labels/vidA/meta", {"recording": {"source": "physical", "sourceResolution": "720p"}})
+        real = serve._atomic_write
+        for problem, said in ((OSError(28, "No space left on device"), "the labels could not be written: [Errno 28] No space left"),
+                              (RuntimeError("a bug"), "the tool failed on this request: RuntimeError('a bug')")):
+            def failing(path, text, problem=problem):
+                if Path(path).name == "frames.jsonl":
+                    raise problem
+                return real(path, text)
+            serve._atomic_write = failing
+            try:
+                with contextlib.redirect_stderr(io.StringIO()) as terminal:   # the traceback goes to the terminal
+                    st, res = self.post("/api/labels/vidA/frames/f00002.jpg", {"frame": self.corner_frame()})
+            finally:
+                serve._atomic_write = real
+            self.assertEqual(st, 500, res)
+            self.assertIn(said, res["error"])
+            self.assertEqual(res.get("problem"), "write-failed" if isinstance(problem, OSError) else None)
+            self.assertIn("Traceback", terminal.getvalue())
+            self.assertEqual(serve.SAVES.in_flight, 0)   # the failed save no longer counts as running
+        # the tool keeps answering, and the frame saves once the folder can be written again
+        self.assertEqual(self.post("/api/labels/vidA/frames/f00002.jpg", {"frame": self.corner_frame()})[0], 200)
+
+    def test_a_failed_second_write_never_leaves_blind_true_beside_prefilled_frames(self):
+        self.config("lab-pair", mode="training", role="training", prefill=[str(self.tmp / "prefill.json")])
+        t = {"id": "Q001", "corners": [[100.0, 100.0], [163.0, 100.0], [163.0, 188.0], [100.0, 188.0]], "estimated": [False] * 4,
+             "outcome": "card", "identity": "TOY-001", "eligible": "yes", "labelSource": "prefill-accepted",
+             "prefill": {"cardId": "TOY-001"}}
+        frame = {"name": "f00001.jpg", "t": 0, "frameW": 1920, "frameH": 1080, "prefillOffered": True, "targets": [t]}
+        real = serve._atomic_write
+        calls = []
+
+        def failing(path, text):
+            calls.append(Path(path).name)
+            if len(calls) == 2:   # the second write of the pair fails, whichever file it is
+                raise OSError(28, "No space left on device")
+            return real(path, text)
+        serve._atomic_write = failing
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                st, _ = self.post("/api/labels/vidA/frames/f00001.jpg", {"frame": frame})
+        finally:
+            serve._atomic_write = real
+        self.assertEqual(st, 500)
+        d = self.tmp / "lab-pair/vidA"
+        meta = json.loads((d / "meta.json").read_text()) if (d / "meta.json").exists() else {}
+        used = (d / "frames.jsonl").exists() and "prefill" in (d / "frames.jsonl").read_text()
+        self.assertFalse(used and meta.get("blind", True), f"{calls}: blind meta beside prefilled frames")
+        shutil.rmtree(d, ignore_errors=True)
+
     def test_mode_mismatch_is_read_only(self):
         self.config("lab-mm", mode="corner")
         self.assertEqual(self.post("/api/labels/vidA/frames/f00002.jpg", {"frame": self.corner_frame()})[0], 200)

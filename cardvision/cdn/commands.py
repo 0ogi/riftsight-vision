@@ -92,10 +92,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--release", help="publish-release: the release folder (named after its id; cardvision build-release)")
     parser.add_argument("--min-version", help="publish-release: the pointer's minimumExtensionVersion (x.y.z)")
     parser.add_argument("--max-version", help="publish-release: maximumExtensionVersion (exclusive); leave it out unless needed")
+    parser.add_argument("--requires-webgpu", action="store_true",
+                        help="publish-release: mark the release pointer with requiresWebGpu: true (WebGPU tier)")
     parser.add_argument("--legal", help="publish-release: LICENSE, NOTICE, PROVENANCE.md for this release "
                                         "(default: releases.legalDir)")
     parser.add_argument("--geometric", help="publish-release: the release's geometric settings file (index.path on this CDN)")
     parser.add_argument("--geo-manifest-sha256", help="publish-release: the SHA-256 of that index's manifest")
+    parser.add_argument("--spatial", help="publish-release: the release's spatial.json settings file (index.path: spatial.bin)")
+    parser.add_argument("--spatial-index", help="publish-release: optional path to spatial.bin (defaults to spatial.bin beside --spatial)")
     parser.add_argument("--set-pointer", action="store_true",
                         help="publish-release: write the pointer (and the data files' entries) into --config first")
     parser.add_argument("--verdict-r", help="publish-release: the update's VERDICT-R.json (cardvision refresh "

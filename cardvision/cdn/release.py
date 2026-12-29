@@ -14,6 +14,7 @@ from typing import Callable, Optional
 from cardvision.cdn import config as _config
 from cardvision.cdn.config import IMMUTABLE_CACHE, INDEX_CACHE, CdnConfig, Refused
 from cardvision.cdn.settings import RELEASE_ID, VERSION_RE
+from cardvision.cdn.target import put_index_conditional
 
 RELEASE_CACHE = IMMUTABLE_CACHE
 # Published beside the weights: the release's license, notice and provenance.
@@ -51,6 +52,9 @@ class LocalRelease:
     prefix: str = "vision/releases/"
     # The geometric stage's settings file, published as <prefix><id>/geometric.json.
     geometric: Optional[ReleaseFile] = None
+    # The zero-OpenCV spatial stage's settings and binary index, published beside release.json.
+    spatial: Optional[ReleaseFile] = None
+    spatial_index: Optional[ReleaseFile] = None
 
     @property
     def doc_file(self) -> ReleaseFile:
@@ -161,12 +165,18 @@ def remote_state(s3, bucket: str, files: list[ReleaseFile], fix_metadata: bool) 
 
 
 def upload_release(s3, bucket: str, lr: LocalRelease, todo: list[ReleaseFile], log: Callable[[str], None] = print) -> int:
-    """The pinned and legal files, then geometric.json, then release.json last within the folder;
-    each one HEAD-checked. Stops at the first failure: nothing after it is written."""
+    """The pinned and legal files (plus spatial.bin), then geometric.json / spatial.json, then
+    release.json last within the folder; each one HEAD-checked. Stops at the first failure."""
     doc = lr.doc_file
     geo_key = lr.geometric.key if lr.geometric else None
-    order = ([f for f in todo if f.key not in (doc.key, geo_key)] + [f for f in todo if f.key == geo_key]
-             + [f for f in todo if f.key == doc.key])
+    sp_key = lr.spatial.key if lr.spatial else None
+    special = {doc.key, geo_key, sp_key}
+    order = (
+        [f for f in todo if f.key not in special]
+        + [f for f in todo if f.key == geo_key]
+        + [f for f in todo if f.key == sp_key]
+        + [f for f in todo if f.key == doc.key]
+    )
     for f in order:
         try:
             s3.put_object(Bucket=bucket, Key=f.key, Body=f.data, ContentType=f.content_type,
@@ -181,17 +191,18 @@ def upload_release(s3, bucket: str, lr: LocalRelease, todo: list[ReleaseFile], l
     return 0
 
 
-def read_release_index(product: CdnConfig, s3, bucket: str) -> dict:
+def read_release_index_with_etag(product: CdnConfig, s3, bucket: str) -> tuple[dict, Optional[str]]:
     """The tool's own record of what was published (not part of the contract), as it is on the
-    bucket. Read before anything is uploaded. A fresh record only when there is none yet: any
-    other failure to read it refuses the run, since a fresh record would replace every entry."""
+    bucket, together with its S3/R2 ETag (None when absent or not reported). Read before anything
+    is uploaded. A fresh record only when there is none yet: any other failure refuses the run."""
     key = product.releases_index_key
     try:
-        body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+        resp = s3.get_object(Bucket=bucket, Key=key)
+        body = resp["Body"].read()
     except Exception as e:  # botocore's NoSuchKey; anything else is a real error
         code = str(getattr(e, "response", {}).get("Error", {}).get("Code", ""))
         if code in ("404", "NoSuchKey", "NotFound"):
-            return {"schemaVersion": 1, "releases": {}}
+            return {"schemaVersion": 1, "releases": {}}, None
         raise Refused(f"{key}: the release index could not be read ({type(e).__name__}: {e}); nothing written") from e
     try:
         idx = json.loads(body)
@@ -199,14 +210,22 @@ def read_release_index(product: CdnConfig, s3, bucket: str) -> dict:
         raise Refused(f"{key}: the release index is not valid JSON ({e}); nothing written") from e
     if not isinstance(idx, dict) or not isinstance(idx.get("releases", {}), dict):
         raise Refused(f"{key}: the release index is not an object with a releases object; nothing written")
-    return idx
+    etag = resp.get("ETag") if isinstance(resp, dict) else None
+    return idx, etag
+
+
+def read_release_index(product: CdnConfig, s3, bucket: str) -> dict:
+    """The tool's own record of what was published (not part of the contract), as it is on the
+    bucket."""
+    return read_release_index_with_etag(product, s3, bucket)[0]
 
 
 def write_release_index(product: CdnConfig, s3, bucket: str, lr: LocalRelease, log: Callable[[str], None] = print, *,
-                        idx: Optional[dict] = None, uploaded: bool = True, refresh_gate: Optional[dict] = None,
-                        gate_only: bool = False, now: Optional[str] = None) -> None:
-    """Record this release in `idx`, the index read before the uploads (`read_release_index`; read
-    now when not given): when files were uploaded (`--fix-metadata` included, which sets a new
+                        idx: Optional[dict] = None, etag: Optional[str] = None, uploaded: bool = True,
+                        refresh_gate: Optional[dict] = None, gate_only: bool = False,
+                        now: Optional[str] = None) -> Optional[str]:
+    """Record this release in `idx`, the index read before the uploads (`read_release_index_with_etag`;
+    read now when not given): when files were uploaded (`--fix-metadata` included, which sets a new
     publishedAt), or when the index does not list it yet or lists it without a publishedAt (a run
     after a crash that found every file already there). `refresh_gate` is how the run cleared the
     refresh gate (None: it did not; the hashes of the verdicts, or ``waived``), written with an `at`.
@@ -215,19 +234,19 @@ def write_release_index(product: CdnConfig, s3, bucket: str, lr: LocalRelease, l
     entry keeps its `refreshGate`, and only a record can fill a `refreshGate` that is null or absent
     (written even when nothing was uploaded); a new entry without a record gets `refreshGate: null`,
     and a listed one without the key (from before the gate) is not given one. Otherwise a listed
-    entry is left as it is. Two runs for different releases at once can drop each other's entry; a
-    later run of that release, with nothing to upload, adds it back. `now` is the time to write
-    (one per run, so that the two writes of a run agree)."""
+    entry is left as it is. When `etag` was observed on read, the write uses S3/R2 conditional
+    ``IfMatch`` so two concurrent runs cannot silently overwrite each other's entry. Returns the
+    written object's ETag (or the unchanged `etag` when nothing was written)."""
     key = product.releases_index_key
     if idx is None:
-        idx = read_release_index(product, s3, bucket)
+        idx, etag = read_release_index_with_etag(product, s3, bucket)
     releases = idx.setdefault("releases", {})
     entry = releases.get(lr.id)
     listed = isinstance(entry, dict)
     upgrade = listed and refresh_gate is not None and entry.get("refreshGate") is None
     complete = listed and "publishedAt" in entry
     if listed and not upgrade and (gate_only or (complete and not uploaded)):
-        return
+        return etag
     now = now or _config.utc_now()
     merged = dict(entry) if listed else {}
     if not gate_only and (uploaded or not complete):
@@ -236,9 +255,11 @@ def write_release_index(product: CdnConfig, s3, bucket: str, lr: LocalRelease, l
     if upgrade or not listed:
         merged["refreshGate"] = {"at": now, **refresh_gate} if refresh_gate else None
     releases[lr.id] = merged
-    s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(idx, indent=1).encode(),
-                  ContentType="application/json", CacheControl=INDEX_CACHE)
+    new_etag = put_index_conditional(
+        s3, bucket, key, json.dumps(idx, indent=1).encode(), cache_control=INDEX_CACHE, etag=etag
+    )
     log(f"index: {key} written")
+    return new_etag
 
 
 def refresh_gate_problem(product: CdnConfig, s3, bucket: str, release_id: str,
@@ -278,15 +299,30 @@ def refresh_gate_problem(product: CdnConfig, s3, bucket: str, release_id: str,
     return None
 
 
-def pointer_block(lr: LocalRelease, min_v: str, max_v: Optional[str], geo_manifest_sha: Optional[str] = None) -> dict:
+def pointer_block(
+    lr: LocalRelease,
+    min_v: str,
+    max_v: Optional[str],
+    geo_manifest_sha: Optional[str] = None,
+    *,
+    requires_webgpu: bool = False,
+) -> dict:
     """The config's `release` field for this release. Key order is part of the bytes:
-    id, path, sha256, minimumExtensionVersion[, maximumExtensionVersion][, geometric]."""
-    block = {"id": lr.id, "path": f"{lr.prefix}{lr.id}/release.json", "sha256": hashlib.sha256(lr.doc_bytes).hexdigest(),
-             "minimumExtensionVersion": min_v}
+    id, path, sha256, minimumExtensionVersion[, maximumExtensionVersion][, requiresWebGpu][, geometric][, spatial]."""
+    block: dict = {"id": lr.id, "path": f"{lr.prefix}{lr.id}/release.json", "sha256": hashlib.sha256(lr.doc_bytes).hexdigest(),
+                   "minimumExtensionVersion": min_v}
     if max_v:
         block["maximumExtensionVersion"] = max_v
+    if requires_webgpu:
+        block["requiresWebGpu"] = True
     if lr.geometric is not None and geo_manifest_sha:
         block["geometric"] = {"path": lr.geometric.key, "sha256": lr.geometric.sha256, "manifestSha256": geo_manifest_sha}
+    if lr.spatial is not None and lr.spatial_index is not None:
+        block["spatial"] = {
+            "path": lr.spatial.key,
+            "sha256": lr.spatial.sha256,
+            "indexSha256": lr.spatial_index.sha256,
+        }
     return block
 
 

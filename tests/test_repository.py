@@ -25,9 +25,8 @@ LICENSE_LINE = {
     ".md": f"<!-- {IDENTIFIER} -->",
     ".html": f"<!-- {IDENTIFIER} -->",
 }
-# The banner holds the RiftSight logo, which TRADEMARK.md keeps out of the license.
-LICENSE_LINE_BY_NAME = {".gitignore": HEADER,
-                        "banner.svg": "<!-- The RiftSight name and logo are not licensed by this repository: see TRADEMARK.md. -->"}
+# The README banner is TabletopCV's open-source vector banner (Apache-2.0).
+LICENSE_LINE_BY_NAME = {".gitignore": HEADER, "Dockerfile": HEADER, "banner.svg": f"<!-- {IDENTIFIER} -->"}
 WITHOUT_COMMENTS = {".json", ".jsonl", ".csv"}
 # Never scanned: caches, the packages npm installs under browser/, the build it writes there, and
 # the OpenCV.js that browser/scripts/build-opencv.mjs writes to browser/vendor/.
@@ -127,7 +126,7 @@ def test_the_package_s_data_files_are_declared_for_the_wheel():
     named = {(package, name) for package, names in declared.items() for name in names}
     found = {(".".join(path.parent.relative_to(ROOT).parts), path.name) for path in (ROOT / "cardvision").rglob("*")
              if is_source(path) and path.suffix != ".py"}
-    assert named == found and len(found) == 4
+    assert named == found and len(found) == 5
     from importlib import resources
 
     for package, name in sorted(named):
@@ -176,9 +175,9 @@ def test_the_docs_give_each_manifest_s_current_sha256():
 # An install command that names this package by name, as the package index holds it: "pip
 # install", any options, then the name with or without a quote. The pattern is written so that
 # this file does not contain what it looks for.
-INSTALL_BY_NAME = re.compile(r"pip3?\s+install\s+(?:-\S+\s+)*[\"']?" + "cardvision", re.IGNORECASE)
+INSTALL_BY_NAME = re.compile(r"pip3?\s+install\s+(?:-\S+\s+)*[\"']?(?:tabletop" + r"cv|card" + "vision)", re.IGNORECASE)
 # What such a command must name: exactly this package, its extras if any, a version if any.
-REQUIREMENT = re.compile(r"pip3?\s+install\s+(?:-\S+\s+)*(?P<quote>[\"']?)" + "cardvision"
+REQUIREMENT = re.compile(r"pip3?\s+install\s+(?:-\S+\s+)*(?P<quote>[\"']?)(?:tabletop" + r"cv|card" + "vision)"
                          + r"(?:\[(?P<extras>[^\]]*)\])?(?:(?:===?|[<>!~]=|[<>])[0-9A-Za-z][0-9A-Za-z.*+!]*(?:,(?:===?|[<>!~]=|[<>])[0-9A-Za-z][0-9A-Za-z.*+!]*)*)?"
                          + r"(?P=quote)(?=\s|$|[`),.;])", re.IGNORECASE)
 NOT_SCANNED = {"__pycache__", "build", "dist", "venv", "node_modules"}
@@ -226,14 +225,14 @@ def test_every_install_by_name_names_the_package_and_its_real_extras():
 
     extras = set(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"])
     assert {"cdn", "video", "download", "train"} <= extras
-    name = "cardvision"
-    for right in (f"python -m pip install {name}", f'python -m pip install "{name}[cdn]"', f"pip install {name}==1.2.3",
-                  f'python -m pip install "{name}[cdn]>=0.5.0rc1"', f"pip install '{name}>=0.4,<1'",
-                  f"pip3 install -U '{name}[video,download]'", f"`python -m pip install {name}` installs them"):
-        assert INSTALL_BY_NAME.search(right) and install_by_name_problem(right, extras) is None, right
-    for wrong in (f'pip install "{name}[videos]"', f"pip install {name}-tools", f"pip install '{name}[cdn,trian]'",
-                  f'pip install "{name}[]"', f"pip install {name}x"):
-        assert INSTALL_BY_NAME.search(wrong) and install_by_name_problem(wrong, extras), wrong
+    for name in ("tabletopcv", "cardvision"):
+        for right in (f"python -m pip install {name}", f'python -m pip install "{name}[cdn]"', f"pip install {name}==1.2.3",
+                      f'python -m pip install "{name}[cdn]>=0.5.0rc1"', f"pip install '{name}>=0.4,<1'",
+                      f"pip3 install -U '{name}[video,download]'", f"`python -m pip install {name}` installs them"):
+            assert INSTALL_BY_NAME.search(right) and install_by_name_problem(right, extras) is None, right
+        for wrong in (f'pip install "{name}[videos]"', f"pip install {name}-tools", f"pip install '{name}[cdn,trian]'",
+                      f'pip install "{name}[]"', f"pip install {name}x"):
+            assert INSTALL_BY_NAME.search(wrong) and install_by_name_problem(wrong, extras), wrong
     for checkout in ('python -m pip install -e ".[video]"', "python -m pip install --no-deps -e .",
                      "python -m pip install -r requirements-lock.txt"):
         assert not INSTALL_BY_NAME.search(checkout), checkout
@@ -402,44 +401,60 @@ def test_shared_theme_reads_the_first_block_only():
 
 
 def test_the_release_files_table_equals_the_pins_in_code():
-    """``fetch-weights`` checks downloads against ``cardvision/release_assets.py``; the table in
-    ``docs/release-files.md`` must give the same files and hashes, and the download block the
-    same address and file list."""
+    """``fetch-weights`` checks downloads against ``cardvision/release_assets.py``; the tables in
+    ``docs/release-files.md`` must give the same files and hashes (for both universal v0.20.0 and
+    legacy v0.1.0), and the download block the same address and file list."""
     from cardvision import release_assets
 
     text = (ROOT / "docs" / "release-files.md").read_text(encoding="utf-8")
-    table = dict(re.findall(r"^\| `([^`]+)` \|[^|]*\| `([0-9a-f]{64})` \|$", text, re.MULTILINE))
-    assert table == {asset.name: asset.sha256 for asset in release_assets.ASSETS}
-    assert f"releases/download/{release_assets.RELEASE_TAG}/" in text
+    sections = text.split("## Legacy v0.1.0", 1)
+    assert len(sections) == 2, "docs/release-files.md must separate universal weights and Legacy v0.1.0"
+    universal_section, legacy_section = sections
+
+    uni_table = dict(re.findall(r"^\| `([^`]+)` \|[^|]*\| `([0-9a-f]{64})` \|$", universal_section, re.MULTILINE))
+    assert uni_table == {asset.name: asset.sha256 for asset in release_assets.ASSETS}
+    assert f"releases/download/{release_assets.RELEASE_TAG}/" in universal_section
     assert release_assets.BASE_URL.endswith(f"/releases/download/{release_assets.RELEASE_TAG}/")
-    assert f"`{release_assets.MODEL_RELEASE_ID}`" in text
-    block = re.search(r"for name in ([^;\n]+); do", text)
-    assert block and set(block.group(1).split()) == set(table)
+    assert f"`{release_assets.MODEL_RELEASE_ID}`" in universal_section
+    uni_block = re.search(r"for name in ([^;\n]+); do", universal_section)
+    assert uni_block and set(uni_block.group(1).split()) == set(uni_table)
+
+    legacy_table = dict(re.findall(r"^\| `([^`]+)` \|[^|]*\| `([0-9a-f]{64})` \|$", legacy_section, re.MULTILINE))
+    assert legacy_table == {asset.name: asset.sha256 for asset in release_assets.LEGACY_ASSETS}
+    assert f"releases/download/{release_assets.LEGACY_RELEASE_TAG}/" in legacy_section
+    assert f"`{release_assets.LEGACY_MODEL_RELEASE_ID}`" in legacy_section
+    legacy_block = re.search(r"for name in ([^;\n]+); do", legacy_section)
+    assert legacy_block and set(legacy_block.group(1).split()) == set(legacy_table)
 
 
 def test_the_hand_block_s_release_document_hash_is_the_pinned_one():
-    """The block that checks ``release.json`` by hand, ``echo "<sha>  release.json"``, is in
-    docs/release-files.md; wherever a page of the repository holds one, it must be the hash
-    pinned in code. Every Markdown file git tracks is read (or, outside a git checkout, every
-    one under the root)."""
+    """Every Markdown file that checks ``SHA256SUMS`` (universal v0.20.0) or ``release.json``
+    (legacy v0.1.0) by hand must use the exact hash pinned in ``cardvision/release_assets.py``."""
     import subprocess
 
     from cardvision import release_assets
 
-    pinned = next(a.sha256 for a in release_assets.ASSETS if a.name == "release.json")
-    pattern = re.compile(r'echo "([0-9a-f]{64})  release\.json"')
+    pinned_sums = next(a.sha256 for a in release_assets.ASSETS if a.name == release_assets.SUMS_NAME)
+    pinned_legacy_rel = next(a.sha256 for a in release_assets.LEGACY_ASSETS if a.name == "release.json")
+    sums_pattern = re.compile(r'echo "([0-9a-f]{64})  SHA256SUMS"')
+    rel_pattern = re.compile(r'echo "([0-9a-f]{64})  release\.json"')
     text = (ROOT / "docs" / "release-files.md").read_text(encoding="utf-8")
-    assert pattern.findall(text) == [pinned]
+    assert sums_pattern.findall(text) == [pinned_sums]
+    assert rel_pattern.findall(text) == [pinned_legacy_rel]
     try:
         listed = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True)
         pages = [ROOT / name for name in listed.stdout.splitlines()]
     except (OSError, subprocess.CalledProcessError):
         pages = [path for path in text_files() if path.suffix == ".md"]
     assert len(pages) > 10
-    found = {str(page.relative_to(ROOT)): pattern.findall(page.read_text(encoding="utf-8")) for page in pages
-             if page.is_file()}
-    assert {page: hashes for page, hashes in found.items() if set(hashes) - {pinned}} == {}
-    assert found.get("docs/release-files.md") == [pinned]
+    sums_found = {str(page.relative_to(ROOT)): sums_pattern.findall(page.read_text(encoding="utf-8")) for page in pages
+                  if page.is_file()}
+    rel_found = {str(page.relative_to(ROOT)): rel_pattern.findall(page.read_text(encoding="utf-8")) for page in pages
+                 if page.is_file()}
+    assert {page: hashes for page, hashes in sums_found.items() if set(hashes) - {pinned_sums}} == {}
+    assert {page: hashes for page, hashes in rel_found.items() if set(hashes) - {pinned_legacy_rel}} == {}
+    assert sums_found.get("docs/release-files.md") == [pinned_sums]
+    assert rel_found.get("docs/release-files.md") == [pinned_legacy_rel]
 
 
 def test_a_fork_can_leave_out_the_maintainer_checks_as_the_readme_says():

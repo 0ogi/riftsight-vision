@@ -15,6 +15,7 @@ from cardvision.cdn.settings import (
     load_data_files,
     load_page,
     release_pointer_problems,
+    releases_pointers_problems,
     serialize_config,
     validate_config,
 )
@@ -106,9 +107,13 @@ def test_load_config_prints_warnings_and_refuses_errors(geo, tmp_path, capsys):
 def test_release_pointer_rules(panel, geo):
     for p in (panel, geo):
         assert release_pointer_problems(p, None) == [] and release_pointer_problems(p, OK_PTR) == []
+        assert release_pointer_problems(p, {**OK_PTR, "requiresWebGpu": True}) == []
+        assert release_pointer_problems(p, {**OK_PTR, "requiresWebGpu": False}) == []
         for bad in ({**OK_PTR, "path": f"vision/releases/{RID}/../x/release.json"}, {**OK_PTR, "id": "ABC"},
                     {**OK_PTR, "sha256": "x"}, {k: v for k, v in OK_PTR.items() if k != "minimumExtensionVersion"},
-                    {**OK_PTR, "maximumExtensionVersion": "1"}, {**OK_PTR, "geometric": {}}, [OK_PTR]):
+                    {**OK_PTR, "maximumExtensionVersion": "1"}, {**OK_PTR, "requiresWebGpu": "yes"},
+                    {**OK_PTR, "requiresWebGpu": 1}, {**OK_PTR, "requiresWebGpu": None},
+                    {**OK_PTR, "geometric": {}}, [OK_PTR]):
             assert release_pointer_problems(p, bad), bad
         assert not validate_config(p, {**GOOD, "cardLink": None, "release": OK_PTR}, None)
     assert release_pointer_problems(geo, {**OK_PTR, "geometric": GEO_PTR}) == []
@@ -119,6 +124,22 @@ def test_release_pointer_rules(panel, geo):
     # Without the stage, any geometric field is refused, even null.
     assert release_pointer_problems(panel, {**OK_PTR, "geometric": GEO_PTR})
     assert release_pointer_problems(panel, {**OK_PTR, "geometric": None})
+
+
+def test_releases_array_pointer_rules(panel, geo):
+    v2 = {**OK_PTR, "minimumExtensionVersion": "0.5.0", "requiresWebGpu": True}
+    for p in (panel, geo):
+        assert releases_pointers_problems(p, None) == []
+        assert releases_pointers_problems(p, []) == []
+        assert releases_pointers_problems(p, [OK_PTR, v2]) == []
+        assert validate_config(p, {**GOOD, "cardLink": None, "releases": [OK_PTR, v2]}, None) == []
+        assert releases_pointers_problems(p, OK_PTR), "must be a list"
+        errs = releases_pointers_problems(p, [OK_PTR, {**v2, "path": "bad"}])
+        assert any("releases[1].path" in e for e in errs)
+        gpu_errs = releases_pointers_problems(p, [OK_PTR, {**v2, "requiresWebGpu": "true"}])
+        assert any("releases[1].requiresWebGpu" in e for e in gpu_errs)
+    assert releases_pointers_problems(geo, [{**OK_PTR, "geometric": GEO_PTR}]) == []
+    assert releases_pointers_problems(panel, [{**OK_PTR, "geometric": GEO_PTR}])
 
 
 def test_the_serializer_is_byte_stable():

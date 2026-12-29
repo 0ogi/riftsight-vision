@@ -17,7 +17,7 @@ also writes `hover-spec.json`. Do not edit it by hand; `--check` fails when it i
 
 The counts overlap: a clause with unit tests and browser checks is in both.
 
-71 clauses; 70 with unit tests; 18 with browser checks; 1 pending only; 4 partial.
+71 clauses; 70 with unit tests; 19 with browser checks; 1 pending only; 4 partial.
 
 | Clause | Title | Status | Unit tests | Browser checks | Pending |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ The counts overlap: a clause with unit tests and browser checks is in both.
 | S-C4 | Nothing is asked for while the pointer is off the picture | current | 2 | - | - |
 | S-C5 | A pointer message over a stale picture asks for a look on that message | current | 7 | - | - |
 | S-C6 | When a load ends with the pointer active, the look is asked at once | current | 6 | - | - |
-| S-C7 | A pointer on an unverified card of a playing video asks for a look at once | current | 9 | - | - |
+| S-C7 | A pointer on an unverified card of a playing video asks for a look at once | current | 9 | playing-names-each | - |
 | S-C8 | A pointer on an unverified card of a still picture asks for a look again | current | 1 | - | - |
 | S-C9 | In an in-page session, a cut under a shown card asks for a look at once | current | 2 | - | - |
 | S-C10 | A look that comes back unanswered is retried after 250, 500, 1000, then 2000 ms | current | 4 | - | - |
@@ -70,7 +70,7 @@ The counts overlap: a clause with unit tests and browser checks is in both.
 | S-W1 | A card is shown when it is named; a box detected and not named shows nothing | current | 2 | art-visible | - |
 | S-W2 | A result more than 2000 ms of video from the picture on screen is not shown | current | 2 | - | - |
 | S-W3 | Nothing from before a seek or a new source is shown | current | 3 | - | - |
-| S-W4 | With keep-card on, a card stays while the pointer stays where it was seen | current | 5 | move-off-clears | - |
+| S-W4 | With keep-card on, a card stays while the pointer stays where it was seen | current | 6 | move-off-clears | - |
 | S-W5 | Under the reading hold, moving onto an overlapping card shows it | current | 3 | covered-kept | - |
 | S-W6 | With keep-card off, a card is kept through short gaps | current | 5 | still-card-no-blink | - |
 | S-W7 | A kept card seen gone is marked held until it is seen again | current | 4 | - | - |

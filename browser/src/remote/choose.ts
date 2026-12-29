@@ -6,7 +6,20 @@
 
 import type { WorkerRequest } from "../messages.js";
 import type { CardTable } from "./card-table.js";
-import { clearStaleSkip, decide, parsePointer, readSkip, type SkipStorage, writeSkip } from "./pointer.js";
+import {
+  addSkip,
+  clearFailure,
+  clearStaleSkip,
+  decide,
+  parsePointer,
+  parsePointers,
+  rankPointers,
+  readSkips,
+  recordPostPreparingFailure,
+  SKIP_KEY,
+  type SkipEntry,
+  type SkipStorage,
+} from "./pointer.js";
 import type { ReleasePointer } from "./pointer.js";
 import { loadRemoteRelease, type RemoteLoadDeps } from "./remote-load.js";
 
@@ -53,6 +66,13 @@ export interface ChooseDeps extends Omit<RemoteLoadDeps, "onDownloading"> {
   storage: SkipStorage;
   /** The settings in effect: their `release` field as written. */
   readReleaseField(): Promise<unknown>;
+  /** Optional version-targeted `releases[]` field from the settings in effect. When provided,
+   *  `parsePointers` picks the highest matching `minimumExtensionVersion` for `running` and
+   *  falls back to `readReleaseField()`. */
+  readReleasesField?(): Promise<unknown>;
+  /** Optional capability flag: set `true` when the browser/device has a usable WebGPU adapter
+   *  so `requiresWebGpu: true` pointers in `releases[]` (or `release`) are eligible. Defaults to `false`. */
+  webGpuAvailable?: boolean;
   /** The running extension's version. */
   running: string;
   now(): number;
@@ -73,37 +93,129 @@ async function bundledId(deps: ChooseDeps): Promise<string> {
 export async function chooseRelease(deps: ChooseDeps, hooks: { onDownloading(): void }): Promise<RemoteReleaseChoice> {
   const t0 = deps.now();
   const ms = (): number => Math.round(deps.now() - t0);
-  const field = parsePointer(await deps.readReleaseField());
-  const skip = await clearStaleSkip(deps.storage, field, await readSkip(deps.storage, Date.now()));
-  const d = decide({ field, running: deps.running, bundledId: await bundledId(deps), skip });
-  if (d.source === "bundled") return { source: "bundled", reason: d.reason, pointer: d.pointer, downloaded: 0, ms: ms() };
+  const releaseRaw = await deps.readReleaseField();
+  const releasesRaw = deps.readReleasesField ? await deps.readReleasesField() : undefined;
+  const webGpuAvailable = deps.webGpuAvailable === true;
+  const settings = { release: releaseRaw, releases: releasesRaw };
+  const primaryField = deps.readReleasesField
+    ? parsePointers(settings, deps.running, { webGpuAvailable })
+    : parsePointer(releaseRaw);
+  const ranked = deps.readReleasesField
+    ? rankPointers(settings, deps.running, { webGpuAvailable })
+    : primaryField.kind === "pointer"
+      ? [{ pointer: primaryField.pointer, raw: releaseRaw }]
+      : [];
 
-  const loaded = await loadRemoteRelease(d.pointer, { ...deps, onDownloading: hooks.onDownloading });
-  if (!loaded.ok) {
-    if (loaded.record) await recordSkip(deps.storage, d.pointer, loaded.reason);
-    return { source: "bundled", reason: loaded.reason, pointer: d.pointer, downloaded: loaded.downloaded, ms: ms() };
+  const nowMs = Date.now();
+  let skips: SkipEntry[] = await readSkips(deps.storage, nowMs);
+  if (skips.length > 0) {
+    if (ranked.length <= 1) {
+      const kept = await clearStaleSkip(deps.storage, primaryField, skips[0]!);
+      skips = kept ? [kept] : [];
+    } else {
+      const kept = skips.filter((s) => ranked.some((r) => r.pointer.id === s.id && r.pointer.sha256 === s.sha256));
+      if (kept.length !== skips.length) {
+        if (kept.length === 0) await deps.storage.remove(SKIP_KEY);
+        else await deps.storage.set({ [SKIP_KEY]: kept.length === 1 ? kept[0]! : kept });
+      }
+      skips = kept;
+    }
   }
-  // The facts are built now, from the very bytes the worker gets (docs/remote-releases.md, "Card facts"); the frame adopts
-  // them only if the worker confirms this release.
-  let facts: CardTable;
-  try {
-    facts = deps.buildCardTable(JSON.parse(await loaded.catalog.text()));
-  } catch {
-    // The runtime would refuse it too (and that would be recorded); here it is only logged.
-    return { source: "bundled", reason: "catalog-unreadable", pointer: d.pointer, downloaded: loaded.downloaded, ms: ms() };
+
+  const currentBundledId = await bundledId(deps);
+  if (ranked.length === 0) {
+    const d = decide({
+      field: primaryField,
+      running: deps.running,
+      bundledId: currentBundledId,
+      skip: skips[0] ?? null,
+      webGpuAvailable,
+    });
+    return { source: "bundled", reason: d.source === "bundled" ? d.reason : "absent", pointer: d.pointer, downloaded: 0, ms: ms() };
   }
-  const request: LoadRequest = {
-    kind: "load",
-    releaseUrl: "release.json",
-    files: loaded.files,
-    ...(deps.bundled.wasmPaths !== undefined ? { wasmPaths: deps.bundled.wasmPaths } : {}),
-  };
-  return { source: "remote", pointer: d.pointer, request, facts, reused: loaded.reused, downloaded: loaded.downloaded, ms: ms() };
+
+  let totalDownloaded = 0;
+  let lastReason = "absent";
+  let lastPointer: ReleasePointer | null = ranked[0]!.pointer;
+
+  for (let i = 0; i < ranked.length; i += 1) {
+    const cand = ranked[i]!.pointer;
+    const hasFallback = i + 1 < ranked.length;
+    const candSkip = skips.find((s) => s.id === cand.id && s.sha256 === cand.sha256) ?? null;
+    const d = decide({
+      field: { kind: "pointer", pointer: cand },
+      running: deps.running,
+      bundledId: currentBundledId,
+      skip: candSkip,
+      webGpuAvailable,
+    });
+    if (d.source === "bundled") {
+      lastReason = d.reason;
+      lastPointer = d.pointer;
+      // Only cascade past a skipped/incompatible higher tier; if top tier matches bundled, use bundled directly.
+      if (hasFallback && (d.reason.startsWith("skipped:") || d.reason === "webgpu-required")) {
+        continue;
+      }
+      return { source: "bundled", reason: d.reason, pointer: d.pointer, downloaded: totalDownloaded, ms: ms() };
+    }
+
+    const loaded = await loadRemoteRelease(d.pointer, { ...deps, onDownloading: hooks.onDownloading });
+    totalDownloaded += loaded.downloaded;
+    if (!loaded.ok) {
+      if (loaded.record) skips = await addSkip(deps.storage, { id: d.pointer.id, sha256: d.pointer.sha256, reason: loaded.reason, at: Date.now() });
+      lastReason = loaded.reason;
+      lastPointer = d.pointer;
+      if (hasFallback) continue;
+      return { source: "bundled", reason: loaded.reason, pointer: d.pointer, downloaded: totalDownloaded, ms: ms() };
+    }
+    // The facts are built now, from the very bytes the worker gets (docs/remote-releases.md, "Card facts"); the frame adopts
+    // them only if the worker confirms this release.
+    let facts: CardTable;
+    try {
+      facts = deps.buildCardTable(JSON.parse(await loaded.catalog.text()));
+    } catch {
+      lastReason = "catalog-unreadable";
+      lastPointer = d.pointer;
+      if (hasFallback) continue;
+      return { source: "bundled", reason: "catalog-unreadable", pointer: d.pointer, downloaded: totalDownloaded, ms: ms() };
+    }
+    const request: LoadRequest = {
+      kind: "load",
+      releaseUrl: "release.json",
+      files: loaded.files,
+      ...(deps.bundled.wasmPaths !== undefined ? { wasmPaths: deps.bundled.wasmPaths } : {}),
+    };
+    return {
+      source: "remote",
+      pointer: d.pointer,
+      request,
+      facts,
+      reused: loaded.reused,
+      downloaded: totalDownloaded,
+      ms: ms(),
+    };
+  }
+
+  return { source: "bundled", reason: lastReason, pointer: lastPointer, downloaded: totalDownloaded, ms: ms() };
 }
 
 /** Record a release not to try again for 24 h (docs/remote-releases.md, "The skip-list"). */
 export async function recordSkip(storage: SkipStorage, pointer: ReleasePointer, reason: string): Promise<void> {
-  await writeSkip(storage, { id: pointer.id, sha256: pointer.sha256, reason, at: Date.now() });
+  await addSkip(storage, { id: pointer.id, sha256: pointer.sha256, reason, at: Date.now() });
+}
+
+/** Record one post-preparing runtime refusal and skip-list the pointer once consecutive refusals hit the threshold. */
+export async function recordRuntimeFailure(
+  storage: SkipStorage,
+  pointer: ReleasePointer,
+  reason: string,
+): Promise<{ count: number; skipped: boolean }> {
+  return recordPostPreparingFailure(storage, pointer, reason, Date.now());
+}
+
+/** Clear consecutive post-preparing refusal history after a remote release loads cleanly. */
+export async function clearRuntimeFailure(storage: SkipStorage, pointer: Pick<ReleasePointer, "id" | "sha256">): Promise<void> {
+  await clearFailure(storage, pointer, Date.now());
 }
 
 /** The log line of one decision (docs/remote-releases.md, "Logging"): no page, channel, video, frame or card. */

@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compact spatial-patch verification stage (``spatial.bin``): zero-retrain mid-layer feature
+matching with no OpenCV or second GPU dependency."""
+
+from cardvision.spatial.index import (
+    FORMAT_VERSION,
+    FORMAT_VERSION_V2,
+    MAGIC,
+    MAGIC_V2,
+    SPATIAL_KIND,
+    SPATIAL_PRESETS,
+    SpatialIndex,
+    SpatialScale,
+    SpatialScaleSpec,
+    bank_mismatch,
+    build_spatial_index,
+    decode_card,
+    decode_spatial,
+    encode_spatial,
+    encode_spatial_v2,
+    is_spatial_index,
+    parse_scales_spec,
+    pool_spatial_cells,
+    quantize_cards,
+    read_spatial_bytes,
+    read_spatial_file,
+    spatial_card_byte_range,
+)
+from cardvision.spatial.mask import (
+    DEFAULT_MIN_VISIBLE_FRACTION,
+    compute_hand_visibility_mask,
+)
+from cardvision.spatial.model import (
+    PATCH_TOKENS_OUTPUT,
+    SPATIAL_OUTPUT,
+    expose_spatial_output,
+    find_spatial_layer,
+    resolve_spatial_output,
+)
+from cardvision.spatial.stage import (
+    SpatialConfig,
+    SpatialStage,
+    load_spatial_config,
+    parse_spatial_config,
+    spatial_config_problems,
+)
+
+__all__ = [
+    "DEFAULT_MIN_VISIBLE_FRACTION",
+    "FORMAT_VERSION",
+    "FORMAT_VERSION_V2",
+    "MAGIC",
+    "MAGIC_V2",
+    "PATCH_TOKENS_OUTPUT",
+    "SPATIAL_KIND",
+    "SPATIAL_OUTPUT",
+    "SPATIAL_PRESETS",
+    "SpatialConfig",
+    "SpatialIndex",
+    "SpatialScale",
+    "SpatialScaleSpec",
+    "SpatialStage",
+    "bank_mismatch",
+    "build_spatial_index",
+    "compute_hand_visibility_mask",
+    "decode_card",
+    "decode_spatial",
+    "encode_spatial",
+    "encode_spatial_v2",
+    "expose_spatial_output",
+    "find_spatial_layer",
+    "is_spatial_index",
+    "load_spatial_config",
+    "parse_scales_spec",
+    "parse_spatial_config",
+    "pool_spatial_cells",
+    "quantize_cards",
+    "read_spatial_bytes",
+    "read_spatial_file",
+    "resolve_spatial_output",
+    "spatial_card_byte_range",
+    "spatial_config_problems",
+]

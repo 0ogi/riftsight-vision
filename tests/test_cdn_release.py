@@ -144,12 +144,18 @@ def test_the_pointer_block_key_order_is_fixed(panel, tmp_path):
     assert list(block) == ["id", "path", "sha256", "minimumExtensionVersion"]
     assert block["sha256"] == hashlib.sha256((folder / "release.json").read_bytes()).hexdigest()
     assert list(pointer_block(lr, "0.3.0", "0.5.0")) == ["id", "path", "sha256", "minimumExtensionVersion", "maximumExtensionVersion"]
+    gpu_block = pointer_block(lr, "0.3.0", "0.5.0", requires_webgpu=True)
+    assert list(gpu_block) == ["id", "path", "sha256", "minimumExtensionVersion", "maximumExtensionVersion", "requiresWebGpu"]
+    assert gpu_block["requiresWebGpu"] is True
+    assert "requiresWebGpu" not in pointer_block(lr, "0.3.0", None, requires_webgpu=False)
     assert "geometric" not in pointer_block(lr, "0.3.0", None, "c" * 64), "no geometric file: no geometric block"
     from cardvision.cdn.release import ReleaseFile
     lr.geometric = ReleaseFile(f"{PREFIX}{RID}/geometric.json", b"{}", hashlib.sha256(b"{}").hexdigest(), "application/json")
     block = pointer_block(lr, "0.3.0", "0.5.0", "c" * 64)
     assert list(block) == ["id", "path", "sha256", "minimumExtensionVersion", "maximumExtensionVersion", "geometric"]
     assert list(block["geometric"]) == ["path", "sha256", "manifestSha256"]
+    gpu_geo = pointer_block(lr, "0.3.0", "0.5.0", "c" * 64, requires_webgpu=True)
+    assert list(gpu_geo) == ["id", "path", "sha256", "minimumExtensionVersion", "maximumExtensionVersion", "requiresWebGpu", "geometric"]
 
 
 def test_the_bundled_release_is_read_from_the_build(panel, tmp_path):
@@ -318,3 +324,20 @@ def test_the_index_check_for_a_pointer_move(panel):
         problem, lines = check(body)
         assert problem is None and lines[0].startswith("WARNING"), body
         assert not lines[0].endswith("nothing written"), "a warning does not say a refusal's words"
+
+
+def test_a_node_check_that_does_not_answer_in_time_is_a_refusal_that_says_what_is_uploaded(tmp_path):
+    import subprocess
+
+    p = product(PANEL_CONFIG, tmp_path)
+    seen = {}
+
+    def hang(cmd, **k):
+        seen.update(k)
+        raise subprocess.TimeoutExpired(cmd, k["timeout"])
+    out = node_verify(p, ["--url", "U", "--expect-id", RID], run=hang, timeout=5)
+    assert seen["timeout"] == 5 and out["ok"] is False
+    assert "did not answer within 5 seconds" in out["reason"] and "changed nothing" in out["reason"]
+    assert f"verify-release-live --candidate {RID}" in out["reason"] and "publish-release again" in out["reason"]
+    before = node_verify(p, ["--dir", "D", "--expect-id", RID], run=hang, timeout=5)
+    assert before["ok"] is False and "nothing was uploaded" in before["reason"]

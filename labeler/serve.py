@@ -647,8 +647,11 @@ def _atomic_write(path: Path, text: str) -> None:
 def _write_set(set_id: str, meta: dict, frames: list) -> None:
     d = Path(CFG.labels_dir) / set_id
     frames = sorted(frames, key=lambda fr: (fr.get("t") or 0, fr.get("name") or ""))
-    _atomic_write(d / "frames.jsonl", "".join(json.dumps(fr, sort_keys=True) + "\n" for fr in frames))
+    # meta.json first: it is where `blind` and `prefillUsed` are recorded. If the second write fails,
+    # the set is left saying a pre-fill may have been used beside frames that did not use it, which
+    # is the safe side; the other order could leave `blind: true` beside frames that used one.
     _atomic_write(d / "meta.json", json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    _atomic_write(d / "frames.jsonl", "".join(json.dumps(fr, sort_keys=True) + "\n" for fr in frames))
 
 
 def _base_meta(set_id: str, meta):
@@ -2066,6 +2069,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with GATE.read():  # the run is checked and the save written with no switch in between
                 self._post(parts, body)
+        except ConnectionError:
+            raise  # the page went away while being answered: nothing more can reach it
+        except OSError as error:
+            # A label file that could not be written (a full disk, a folder that can't be written):
+            # the page shows this reason, not "the server did not answer".
+            traceback.print_exc()
+            self._json({"error": f"the labels could not be written: {error}", "problem": "write-failed"}, 500)
+        except Exception as error:
+            traceback.print_exc()
+            self._json({"error": f"the tool failed on this request: {error!r}; the terminal has the details"}, 500)
         finally:
             if saving:
                 with SAVES.lock:

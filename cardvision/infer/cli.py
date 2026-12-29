@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import statistics
 import sys
 from pathlib import Path
@@ -42,6 +43,10 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="the geometric stage's settings file, which pins its descriptor index: the recognizer's "
                              "candidates are verified with local features (needs the geometric extra). It may be "
                              "given with --release; without it nothing changes")
+    parser.add_argument("--spatial", metavar="S.json",
+                        help="the compact spatial-patch stage's settings file (spatial.json pinning spatial.bin): "
+                             "verifies recognizer candidates with multi-scale patch MaxSim and automatic cls_hand "
+                             "visibility masking (zero OpenCV dependency)")
     parser.add_argument("--art", metavar="DIR_OR_URL",
                         help="folder or URL base that the catalog's art paths are resolved against (contact sheet only)")
     parser.add_argument("--annotate", metavar="DIR", help="write each frame with its boxes and names drawn")
@@ -62,6 +67,45 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="for video, the image format the frames are named for and --frames writes them in "
                              "(default jpg). png is lossless; the labeling tool can fingerprint PNG frames, so "
                              "that a manifest row made from one is found again by its content")
+    parser.add_argument("--allowlist", metavar="FILE",
+                        help="restrict or boost recognition to card IDs listed in FILE (JSON array of strings or "
+                             "one ID per line; blank lines and '#' comments ignored)")
+    parser.add_argument("--allowlist-mode", choices=("filter", "boost"), default="filter",
+                        help="how --allowlist is applied: 'filter' (default) masks other cards out for strictly closed "
+                             "sets; 'boost' (recommended for decklists/priors where off-list cards may appear) adds "
+                             "--allowlist-boost to allowed cards before ranking")
+    parser.add_argument("--allowlist-boost", type=float, default=0.06, metavar="DELTA",
+                        help="additive score prior for --allowlist-mode boost (default 0.06)")
+    parser.add_argument("--no-expand-identities", action="store_true",
+                        help="match --allowlist IDs strictly by printing instead of expanding across identity groups")
+    parser.add_argument("--top-k", type=int, default=None, metavar="K",
+                        help="include up to K distinct-identity candidates in each face's 'topK' field")
+    parser.add_argument("--inspect-out", metavar="DIR",
+                        help="write debug inspection JSONL (raw boxes, rejection reasons, Top-K with boost deltas, "
+                             "droppedBoxes) and exact ONNX model-input crop PNGs into DIR (outside the repo)")
+    parser.add_argument("--board-graph", action="store_true",
+                        help="track persistent physical tabletop card slots (VISIBLE/MOVING/OCCLUDED_BY) across "
+                             "frames and attach 'boardGraph' track state to each output record")
+    parser.add_argument("--bidirectional", action="store_true",
+                        help="with --board-graph: buffer frame history and run offline bidirectional VOD "
+                             "propagation before printing output records")
+    parser.add_argument("--board-decklist", metavar="FILE",
+                        help="with --board-graph: Layer-3 decklist soft prior file (JSON array or one card ID per line)")
+    parser.add_argument("--board-decklist-boost", type=float, default=0.05, metavar="DELTA",
+                        help="with --board-decklist: additive cosine prior for decklist identities (default 0.05)")
+    parser.add_argument("--board-zone-priors", metavar="FILE",
+                        help="with --board-graph: JSON array of Layer-3 zone priors "
+                             "([{name, rect: [x0,y0,x1,y1], cards: [...], boost?, offlistPenalty?}])")
+    parser.add_argument("--scan", action="store_true",
+                        help="emit debounced card-appearance records (CardAppearanceScanner) instead of per-frame JSON")
+    parser.add_argument("--exclude-rect", action="append", default=None, metavar="X,Y,W,H",
+                        help="normalized [0..1] overlay/facecam rectangle to ignore before recognition (repeatable)")
+    parser.add_argument("--confirm-frames", type=int, default=2, metavar="N",
+                        help="with --scan, sightings required within --confirm-window to confirm a card (default 2)")
+    parser.add_argument("--confirm-window", type=float, default=3.0, metavar="SECONDS",
+                        help="with --scan, time window for --confirm-frames (default 3.0)")
+    parser.add_argument("--disappear-after", type=float, default=4.0, metavar="SECONDS",
+                        help="with --scan, non-static absence seconds before ending an appearance (default 4.0)")
 
 
 def _note(message: str) -> None:
@@ -110,6 +154,41 @@ def _spread(counts: list[int]) -> str:
     return f"{min(counts)} / {statistics.median(counts):g} / {max(counts)}"
 
 
+def _load_allowlist(path: str | Path) -> list[str]:
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"{p}: no such allowlist file")
+    text = p.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        raw = json.loads(text)
+        if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+            raise ValueError(f"{p}: JSON allowlist must be an array of card ID strings")
+        return [x.strip() for x in raw if x.strip()]
+    out: list[str] = []
+    for line in text.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if stripped:
+            out.append(stripped)
+    return out
+
+
+def _parse_exclude_rects(raw: list[str] | None) -> list[tuple[float, float, float, float]]:
+    if not raw:
+        return []
+    rects: list[tuple[float, float, float, float]] = []
+    for item in raw:
+        parts = [p.strip() for p in item.split(",")]
+        if len(parts) != 4:
+            raise ValueError(f"--exclude-rect must be X,Y,W,H (normalized 0..1), got {item!r}")
+        x, y, w, h = (float(p) for p in parts)
+        if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0 or h <= 0:
+            raise ValueError(f"--exclude-rect has invalid dimensions: {item!r}")
+        rects.append((x, y, w, h))
+    return rects
+
+
 def _run(args: argparse.Namespace) -> int:
     from cardvision.core.catalog import IDENTITY_NAME
     from cardvision.core.constants import DETECTOR_BACK_CLASS
@@ -127,6 +206,14 @@ def _run(args: argparse.Namespace) -> int:
     from cardvision.infer.prefill import prefill_record
     from cardvision.infer.render import write_annotated, write_crops, write_frame
 
+    if args.inspect_out and args.scan:
+        raise ValueError("--inspect-out cannot be combined with --scan")
+    if args.bidirectional and not args.board_graph:
+        raise ValueError("--bidirectional requires --board-graph")
+    if (args.board_decklist or args.board_zone_priors) and not args.board_graph:
+        raise ValueError("--board-decklist and --board-zone-priors require --board-graph")
+    if args.board_graph and args.scan:
+        raise ValueError("--board-graph cannot be combined with --scan")
     if not args.release:
         for label, value in (("detector", args.detector), ("recognizer", args.recognizer),
                              ("bank", args.bank), ("catalog", args.catalog), ("accept rule", args.accept)):
@@ -135,6 +222,8 @@ def _run(args: argparse.Namespace) -> int:
     spec = spec_from_arguments(args.release, args.detector, args.recognizer, args.bank, args.catalog, args.accept)
     if args.geometric:
         spec = spec.replacing(geometric=args.geometric)
+    if args.spatial:
+        spec = spec.replacing(spatial=args.spatial)
     expand_inputs(args.inputs)  # fail on a missing input before any model is loaded
     max_rows = DEFAULT_MAX_ROWS if args.contact_sheet_rows is None else args.contact_sheet_rows
     if max_rows < 1:
@@ -142,6 +231,17 @@ def _run(args: argparse.Namespace) -> int:
     page_rows = DEFAULT_PAGE_ROWS if args.contact_sheet_page_rows is None else args.contact_sheet_page_rows
     if page_rows < 1:
         raise ValueError("--contact-sheet-page-rows must be at least 1")
+
+    allowlist = _load_allowlist(args.allowlist) if args.allowlist else None
+    exclude_rects = _parse_exclude_rects(args.exclude_rect)
+    top_k = args.top_k
+    if top_k is not None and top_k < 1:
+        raise ValueError("--top-k must be at least 1")
+    if args.inspect_out and top_k is None:
+        top_k = 5
+    if args.board_graph and top_k is None:
+        top_k = 5
+    expand_ids = not args.no_expand_identities
 
     configuration = open_configuration(spec)
     catalog, pipeline = configuration.catalog, configuration.pipeline
@@ -155,20 +255,125 @@ def _run(args: argparse.Namespace) -> int:
     # Where different cards can share a name, a drawn name is followed by the card id.
     with_ids = catalog.identity != IDENTITY_NAME
 
+    if args.scan:
+        from cardvision.infer.scanner import CardAppearanceScanner, ScannerOptions
+
+        scanner = CardAppearanceScanner(
+            pipeline,
+            ScannerOptions(
+                allowlist=allowlist,
+                expand_identity_groups=expand_ids,
+                allowlist_mode=args.allowlist_mode,
+                allowlist_boost=args.allowlist_boost,
+                top_k=top_k,
+                exclude_rects=tuple(exclude_rects),
+                confirm_frames=args.confirm_frames,
+                confirm_window_sec=args.confirm_window,
+                disappear_after_sec=args.disappear_after,
+            ),
+        )
+        scanned_frames = 0
+        static_skips = 0
+        for frame in read_frames(args.inputs, args.every, args.frame_format):
+            step = scanner.push(frame.rgb, frame.t, name=frame.name, source=frame.source)
+            scanned_frames += 1
+            if step.static_skipped:
+                static_skips += 1
+        appearances = scanner.finish()
+        for app in appearances:
+            print(json.dumps(app.to_json()), flush=True)
+        _note(f"scan: {scanned_frames} frame(s) ({static_skips} static-skipped), {len(appearances)} appearance(s)")
+        return 0
+
     rows: list[SheetRow] = []
     skipped_rows = 0
     prefill = None
+    prefill_tmp: Path | None = None
     if args.prefill_out:
         Path(args.prefill_out).parent.mkdir(parents=True, exist_ok=True)
-        prefill = open(args.prefill_out, "w", encoding="utf-8")
+        # Written beside the final name and renamed on success, so a failed run leaves no
+        # partial pre-fill (an earlier file stays as it was).
+        prefill_tmp = Path(str(args.prefill_out) + ".tmp")
+        prefill = open(prefill_tmp, "w", encoding="utf-8")
     frames = faces = backs = named = 0
     faces_per_frame: list[int] = []
     backs_per_frame: list[int] = []
     empty = []
+    if args.inspect_out:
+        from cardvision.infer.inspector import write_frame_inspection
+
+        inspect_jsonl = Path(args.inspect_out) / "inspection.jsonl"
+        inspect_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        inspect_jsonl.write_text("", encoding="utf-8")
+    board_graph = None
+    buffered_records: list[tuple[int, float, bool, dict]] = []
+    if args.board_graph:
+        from cardvision.infer.board_graph import BoardGraph, BoardGraphConfig, ZonePrior, observations_from_frame_result
+
+        ident_map = catalog.identities()
+        deck_ids: frozenset[str] | None = None
+        if args.board_decklist:
+            raw_deck = _load_allowlist(args.board_decklist)
+            deck_ids = frozenset(ident_map.get(c, c) if expand_ids else c for c in raw_deck)
+        zone_priors: list[ZonePrior] = []
+        if args.board_zone_priors:
+            zp_path = Path(args.board_zone_priors)
+            if not zp_path.is_file():
+                raise FileNotFoundError(f"{zp_path}: no such zone priors file")
+            raw_zones = json.loads(zp_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_zones, list):
+                raise ValueError(f"{zp_path}: zone priors must be a JSON array")
+            for item in raw_zones:
+                raw_cards = item.get("cards") or item.get("identities") or []
+                z_ids = frozenset(ident_map.get(c, c) if expand_ids else c for c in raw_cards)
+                zone_priors.append(
+                    ZonePrior(
+                        name=str(item.get("name", "zone")),
+                        rect=tuple(float(v) for v in item["rect"]),  # type: ignore[arg-type]
+                        identities=z_ids,
+                        boost=float(item.get("boost", 0.05)),
+                        offlist_penalty=float(item.get("offlistPenalty", 0.0)),
+                    )
+                )
+        board_graph = BoardGraph(
+            BoardGraphConfig(
+                record_history=bool(args.bidirectional),
+                decklist_identities=deck_ids,
+                decklist_boost=float(args.board_decklist_boost),
+                zone_priors=tuple(zone_priors),
+            )
+        )
     try:
         for frame in read_frames(args.inputs, args.every, args.frame_format):
-            result = pipeline.analyze_frame(frame)
-            print(json.dumps(result.to_json()), flush=True)
+            result = pipeline.analyze_frame(
+                frame,
+                allowlist=allowlist,
+                expand_identity_groups=expand_ids,
+                allowlist_mode=args.allowlist_mode,
+                allowlist_boost=args.allowlist_boost,
+                top_k=top_k,
+                exclude_rects=exclude_rects or None,
+                include_dropped_boxes=bool(args.inspect_out),
+            )
+            payload = result.to_json()
+            if board_graph is not None:
+                t_sec = float(frame.t) if frame.t is not None else float(frames)
+                obs = observations_from_frame_result(result, identities=catalog.identities())
+                step = board_graph.step(t_sec, obs, frame_rgb=frame.rgb)
+                if args.bidirectional:
+                    buffered_records.append((step.frame_index, step.t_sec, step.discontinuity, payload))
+                else:
+                    payload["boardGraph"] = step.to_json()
+                    print(json.dumps(payload), flush=True)
+            else:
+                print(json.dumps(payload), flush=True)
+            if args.inspect_out:
+                write_frame_inspection(
+                    args.inspect_out,
+                    result,
+                    pipeline.recognizer.rule,
+                    pipeline.recognizer.preprocess,
+                )
             frames += 1
             faces_per_frame.append(len(result.faces))
             backs_per_frame.append(sum(1 for card in result.cards if card.cls == DETECTOR_BACK_CLASS))
@@ -190,9 +395,26 @@ def _run(args: argparse.Namespace) -> int:
                 room = max(0, max_rows - len(rows))
                 rows.extend(new_rows[:room])
                 skipped_rows += len(new_rows) - min(room, len(new_rows))
-    finally:
+        if board_graph is not None and args.bidirectional:
+            consolidated = board_graph.consolidate_bidirectional()
+            for fidx, t_sec, discontinuity, payload in buffered_records:
+                tracks = consolidated.get(fidx, [])
+                payload["boardGraph"] = {
+                    "frameIndex": fidx,
+                    "tSec": round(t_sec, 4),
+                    "discontinuity": discontinuity,
+                    "bidirectional": True,
+                    "tracks": [t.to_json() for t in tracks],
+                }
+                print(json.dumps(payload), flush=True)
+    except BaseException:
         if prefill is not None:
             prefill.close()
+            prefill_tmp.unlink(missing_ok=True)
+        raise
+    if prefill is not None:
+        prefill.close()
+        os.replace(prefill_tmp, args.prefill_out)
 
     if args.contact_sheet:
         art = ArtLibrary(catalog, args.art)

@@ -8,9 +8,9 @@
 
 import type { IdentityRule } from "./identity.js";
 import type { LoadTimings } from "./load.js";
-import type { FrameAnalysis } from "./pipeline.js";
+import type { AmbientMode, FrameAnalysis } from "./pipeline.js";
 import type { ExecutionProvider } from "./providers.js";
-import type { AcceptRule } from "./recognizer.js";
+import type { AcceptRule, AllowlistMode } from "./recognizer.js";
 import type { TiltedRetrySettings } from "./tilt.js";
 
 /**
@@ -101,7 +101,7 @@ export type WorkerRequest =
        *  visitor chose. Nothing is then fetched for the release; each file is checked against the
        *  size and SHA-256 the document pins, as a fetched one is. */
       files?: Record<string, Blob>;
-      wasmPaths?: string;
+      wasmPaths?: string | { mjs?: string; wasm?: string };
       providers?: ExecutionProvider[];
       /** The geometric stage's settings document (it names the packed index). When given, the
        *  stage loads after the release and joins between frames; until then, and whenever it
@@ -121,6 +121,20 @@ export type WorkerRequest =
       /** False turns the tilted retry's watchdog off (default: on), as `geometricWatchdog` does
        *  for the stage. */
       tiltedWatchdog?: boolean;
+      /** Zero-OpenCV `spatial.bin` or `spatial.json` URL for mid-layer spatial-patch verification.
+       *  Requires no WebGPU and no OpenCV.js; loads after the release and joins between frames. */
+      spatialUrl?: string;
+      /** Expected SHA-256 of the `spatial.json` settings document when `spatialUrl` names a JSON settings file. */
+      spatialSettingsSha256?: string;
+      /** Expected SHA-256 of `spatial.bin` (verified on eager fetches and 200 OK Range fallbacks). */
+      spatialIndexSha256?: string;
+      /** True (default for HTTP URLs) uses HTTP 206 Range slicing; false fetches eagerly. */
+      spatialLazy?: boolean;
+      /** False turns the spatial stage watchdog off (default: on). */
+      spatialWatchdog?: boolean;
+      /** True permits loading a new release on an already-warm worker, reusing compiled ONNX
+       *  sessions whose SHA-256 and settings match and caching visited remote releases/spatial stages. */
+      reload?: boolean;
     }
   /** Load the geometric stage now, on a release this worker loaded without one (the session's
    *  `geometricLoad: "pointer"`). The fields are those of `load`; the load's `geometricWatchdog`
@@ -132,6 +146,14 @@ export type WorkerRequest =
       geometricUrl: string;
       geometricDebug?: boolean;
       geometricManifestSha256?: string;
+    }
+  /** Load the zero-OpenCV spatial stage now on an already-loaded release (`spatialLoad: "pointer"`). */
+  | {
+      kind: "load-spatial";
+      spatialUrl: string;
+      spatialSettingsSha256?: string;
+      spatialIndexSha256?: string;
+      spatialLazy?: boolean;
     }
   | {
       kind: "frame";
@@ -158,6 +180,54 @@ export type WorkerRequest =
        *  and only while nothing that changes an answer happened since; otherwise it analyzes
        *  this picture. The reply's analysis then has `reused: true`. */
       reuseOf?: number;
+      /** True runs recognition only on `focusGroup(faces, focus)` (pipeline.ts `AnalyzeOptions`). */
+      focusOnly?: boolean;
+      /** Controls off-pointer ambient recognition (`"off"` | `"boxes"` | `"recognized-idle"`). */
+      ambientMode?: AmbientMode;
+      /** False skips the Tracker and TemporalGate (`tracks` returns `{ shown: false, cards: [] }`). */
+      tracks?: boolean;
+      /** Positive luma MAD threshold enabling 8x6 Tile-Max MAD static-frame skip before detector. */
+      tileMadThreshold?: number;
+      /** Override forward seek discontinuity threshold in seconds. */
+      discontinuityForwardSec?: number;
+      /** Optional candidate-set restriction or soft prior (card IDs). */
+      allowlist?: readonly string[];
+      expandIdentityGroups?: boolean;
+      allowlistMode?: AllowlistMode;
+      allowlistBoost?: number;
+      /** When > 0, populate `FaceResult.topK` with top-K distinct-identity candidates. */
+      topK?: number;
+      /** Normalized `[0..1]` overlay/facecam exclusion rects filtered before recognition. */
+      excludeRects?: ReadonlyArray<{ x: number; y: number; width: number; height: number }>;
+      /** Minimum fraction of a face box's area intersecting an `excludeRect` to exclude it. */
+      excludeOverlap?: number;
+      /** When true, attach detector boxes dropped by `minCropPx` or `excludeRects` to `FrameAnalysis.droppedBoxes`. */
+      includeDroppedBoxes?: boolean;
+    }
+  /** Zero-detector lazy hover query against the worker's latest cached frame and detector boxes. */
+  | {
+      kind: "hover-cached";
+      videoTimeSec: number;
+      envelope: FrameEnvelope;
+      focus: { x: number; y: number } | null;
+      tilted?: boolean;
+      geometricScope?: "focus";
+      rotatedOutlines?: boolean;
+      ambientMode?: AmbientMode;
+      tracks?: boolean;
+      allowlist?: readonly string[];
+      expandIdentityGroups?: boolean;
+      allowlistMode?: AllowlistMode;
+      allowlistBoost?: number;
+      topK?: number;
+      includeDroppedBoxes?: boolean;
+    }
+  /** Phase-2 incremental ambient recognition slice (`ambientMode: "recognized-idle"`). */
+  | {
+      kind: "ambient-step";
+      videoTimeSec: number;
+      envelope: FrameEnvelope;
+      maxFaces?: number;
     };
 
 /** A frame result's `error` when the frame arrived while another was still being analyzed. */
@@ -217,4 +287,13 @@ export interface TiltedStatus {
   reason: string;
 }
 
-export type WorkerReply = { kind: "pong" } | ReleaseStatus | ReleaseProgress | FrameResult | GeometricStatus | TiltedStatus;
+/** The zero-OpenCV spatial stage's state: `loading`, `ready`, or `off`. */
+export interface SpatialStatus {
+  kind: "spatial-status";
+  state: "loading" | "ready" | "off";
+  reason: string | null;
+  bytes: number | null;
+  mode?: "range" | "eager" | null;
+}
+
+export type WorkerReply = { kind: "pong" } | ReleaseStatus | ReleaseProgress | FrameResult | GeometricStatus | SpatialStatus | TiltedStatus;

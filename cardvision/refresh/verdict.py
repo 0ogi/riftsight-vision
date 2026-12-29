@@ -25,7 +25,10 @@ Prints the verdict (PASS, FAIL or INVALID) with every number it used and writes
 ``VERDICT-R.json`` or ``VERDICT-N.json`` into the folder. Exit 0 PASS, 1 FAIL, 3 INVALID.
 An input that is missing or not shaped as the tools write it gives INVALID, never FAIL or a
 traceback. A folder that does not exist gives INVALID and nothing is written; a verdict file
-that cannot be written turns the verdict into INVALID, so that no PASS goes unrecorded.
+that cannot be written turns the verdict into INVALID, so that no PASS goes unrecorded. A run
+removes the folder's old verdict file before it judges, so a run that stops early leaves none. The
+verdict records ``candidate.releases``, the release id the judged runs name (``null`` for a run
+that names none).
 
 ``realFacesBySource`` counts, for each source, the readable faces of every source type that
 equals one of its ``types`` or starts with one of its ``prefixes``.
@@ -41,6 +44,8 @@ from collections.abc import Mapping
 from importlib import resources
 from pathlib import Path
 from typing import Any
+
+from cardvision.core.json_schema import schema_errors as _shared_schema_errors
 
 SCHEMA_ID = "refresh-rule/1"
 DEFAULT_REHEARSAL_ENV = "REFRESH_REHEARSAL"
@@ -65,82 +70,16 @@ def rule_schema() -> dict[str, Any]:
     return json.loads(resources.files("cardvision.refresh").joinpath("rule_schema.json").read_text(encoding="utf-8"))
 
 
-def _type_ok(value: Any, kind: str) -> bool:
-    if kind == "object":
-        return isinstance(value, dict)
-    if kind == "array":
-        return isinstance(value, list)
-    if kind == "string":
-        return isinstance(value, str)
-    if kind == "boolean":
-        return isinstance(value, bool)
-    if kind == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
-    if kind == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    raise ValueError(f"schema type {kind!r} is not supported here")
-
-
 def schema_errors(value: Any, schema: Mapping[str, Any] | None = None, root: Mapping[str, Any] | None = None,
                   where: str = "PARAMETERS") -> list[str]:
     """What is wrong with ``value`` under ``schema`` (default: the rule schema).
 
-    A small validator for the keywords ``rule_schema.json`` uses, so that ``verdict`` needs no
-    library; the tests check it agrees with a full JSON Schema validator.
+    Delegates to ``cardvision.core.json_schema.schema_errors``; tests verify agreement with a
+    full Draft 2020-12 validator.
     """
     if schema is None:
         schema = root = rule_schema()
-    root = schema if root is None else root
-    if "$ref" in schema:
-        ref = schema["$ref"]
-        if not ref.startswith("#/$defs/"):
-            raise ValueError(f"schema reference {ref!r} is not supported here")
-        return schema_errors(value, root["$defs"][ref.split("/")[-1]], root, where)
-    errors: list[str] = []
-    if "const" in schema and value != schema["const"]:
-        return [f"{where}: must be {json.dumps(schema['const'])}"]
-    if "enum" in schema and value not in schema["enum"]:
-        return [f"{where}: must be one of {', '.join(json.dumps(x) for x in schema['enum'])}"]
-    if "type" in schema and not _type_ok(value, schema["type"]):
-        return [f"{where}: must be of type {schema['type']}"]
-    if "not" in schema and not schema_errors(value, schema["not"], root, where):
-        return [f"{where}: {json.dumps(value)} is not allowed here"]
-    if "anyOf" in schema and all(schema_errors(value, branch, root, where) for branch in schema["anyOf"]):
-        errors.append(f"{where}: matches none of its allowed forms ({schema.get('description', 'see the schema')})")
-    if isinstance(value, str):
-        if len(value) < schema.get("minLength", 0):
-            errors.append(f"{where}: must not be empty")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
-            errors.append(f"{where}: {value!r} does not match {schema['pattern']}")
-    if _type_ok(value, "number"):
-        if "minimum" in schema and value < schema["minimum"]:
-            errors.append(f"{where}: must be at least {schema['minimum']}")
-        if "maximum" in schema and value > schema["maximum"]:
-            errors.append(f"{where}: must be at most {schema['maximum']}")
-    if isinstance(value, list):
-        if len(value) < schema.get("minItems", 0):
-            errors.append(f"{where}: must hold at least {schema['minItems']} item(s)")
-        if schema.get("uniqueItems") and len({json.dumps(x, sort_keys=True) for x in value}) != len(value):
-            errors.append(f"{where}: items must be unique")
-        if "items" in schema:
-            for i, item in enumerate(value):
-                errors += schema_errors(item, schema["items"], root, f"{where}[{i}]")
-    if isinstance(value, dict):
-        if len(value) < schema.get("minProperties", 0):
-            errors.append(f"{where}: must hold at least {schema['minProperties']} key(s)")
-        errors += [f"{where}: {key!r} is required" for key in schema.get("required", []) if key not in value]
-        properties = schema.get("properties", {})
-        extra = schema.get("additionalProperties", True)
-        for key, item in value.items():
-            if "propertyNames" in schema:
-                errors += schema_errors(key, schema["propertyNames"], root, f"{where} key {key!r}")
-            if key in properties:
-                errors += schema_errors(item, properties[key], root, f"{where}.{key}")
-            elif extra is False:
-                errors.append(f"{where}: unknown key {key!r}")
-            elif isinstance(extra, dict):
-                errors += schema_errors(item, extra, root, f"{where}.{key}")
-    return errors
+    return _shared_schema_errors(value, schema, root, where, root_label="PARAMETERS")
 
 
 def parameter_errors(p: Any) -> list[str]:
@@ -381,19 +320,60 @@ def gate_n(p: Mapping[str, Any], d: str | Path, rule: str | Path | None = None,
     return verdict, notes, rows
 
 
+# --------------------------------------------------------------------------- who was judged
+def candidate_releases(gate: str, p: Mapping[str, Any], folder: str | Path) -> list[str | None]:
+    """The release ids the judged runs record for the candidate, sorted and without repeats.
+
+    Gate R reads ``candidate.release`` of each ``diff-*.json`` the rule names; gate N reads the
+    release id in each ``cand[-<arm>]/evaluate-hover.json``. A run that records no id adds ``None``
+    (last), so the list says that some judged run did not name its release; an input that cannot
+    be read gives ``[None]``.
+    """
+    folder = Path(folder)
+    try:
+        if gate == "replay":
+            files = [folder / f"diff-{data}{_suffix(arm)}.json" for data in p["datasets"] for arm in _arms(p)]
+            ids = [(_read(f).get("candidate") or {}).get("release") for f in files if f.exists()]
+        else:
+            ids = []
+            for arm in _arms(p):
+                configuration = _read(folder / f"cand{_suffix(arm)}" / "evaluate-hover.json").get("configuration") or {}
+                ids.append(configuration.get("release") or configuration.get("releaseId"))
+    except INPUT_ERRORS:
+        return [None]
+    named = sorted({i for i in ids if isinstance(i, str) and i})
+    missing = not ids or any(not (isinstance(i, str) and i) for i in ids)
+    return named + [None] if missing else named
+
+
 # --------------------------------------------------------------------------- one entry point
 def judge(gate: str, folder: str | Path, rule: str | Path, *, sha_file: str | Path | None = None,
           rehearsal: bool | None = None, reference: str | Path | None = None, write: bool = True) -> dict[str, Any]:
     """Judge ``folder`` by ``rule`` for ``gate`` (``"replay"`` or ``"newcard"``).
 
     Returns the verdict document (``gate``, ``rule``, ``verdict``, ``notes``, ``detail``,
-    ``rehearsal``) and, with ``write``, writes it to ``VERDICT-<R|N>.json`` in the folder.
+    ``rehearsal``, ``candidate``) and, with ``write``, writes it to ``VERDICT-<R|N>.json`` in the
+    folder, after removing any verdict an earlier run left there. ``candidate.releases`` lists the
+    release ids the judged runs record; ``cdn publish-release`` refuses a verdict whose list is not
+    the release it publishes.
     ``rehearsal`` left as ``None`` reads the rule's ``rehearsalEnv`` variable. A refused rule
     raises ``RuleError`` and writes nothing. A missing folder, a malformed input or a verdict
     file that cannot be written gives INVALID (see the module's description).
     """
     if gate not in GATES:
         raise ValueError(f"gate must be one of {sorted(GATES)}")
+    if write and Path(folder).is_dir():
+        # An earlier run's verdict must never stand in for this one: a run that stops before it writes
+        # (a refused rule, an unwritable file) leaves no verdict, not the old one.
+        stale = Path(folder, f"VERDICT-{GATES[gate]}.json")
+        try:
+            stale.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            return {"gate": GATES[gate], "rule": None, "verdict": "INVALID",
+                    "notes": [f"could not remove the old {stale}: {error}"], "detail": {}, "candidate": {"releases": [None]},
+                    "rehearsal": bool(rehearsal)}
     p, sha = load_rule(rule, sha_file)
     if rehearsal is None:
         rehearsal = os.environ.get(p.get("rehearsalEnv", DEFAULT_REHEARSAL_ENV)) == "1"
@@ -410,7 +390,8 @@ def judge(gate: str, folder: str | Path, rule: str | Path, *, sha_file: str | Pa
             # an input that is missing or not shaped as the tools write it: never a FAIL, never a PASS
             verdict, notes, rows = "INVALID", [f"unreadable input: {type(error).__name__}: {error}"], {}
     out = {"gate": GATES[gate], "rule": sha, "verdict": verdict, "notes": notes, "detail": rows,
-           "rehearsal": rehearsal}
+           "rehearsal": rehearsal,
+           "candidate": {"releases": candidate_releases(gate, p, folder) if present else [None]}}
     if write and present:
         target = Path(folder, f"VERDICT-{out['gate']}.json")
         try:

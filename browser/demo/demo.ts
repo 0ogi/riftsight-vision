@@ -59,8 +59,9 @@
 // either, and nothing is uploaded.
 
 import { sourceSize } from "../src/capture.js";
-import { type FrameAnalysis, hoverAt } from "../src/pipeline.js";
+import { type BoxResult, type FrameAnalysis, hoverAt } from "../src/pipeline.js";
 import { createSession, pictureBox, type Session, type Shown } from "../src/session.js";
+import type { WorkerLike } from "../src/worker-session.js";
 import { boxAtPoint, type DetailsFile, detailsView, type DetailsView, SPARK_FRAMES } from "./details.js";
 import { renderDetails } from "./details-dom.js";
 import {
@@ -140,6 +141,20 @@ const imagesFolderInput = byId<HTMLInputElement>("images-folder");
 const localProblem = byId<HTMLParagraphElement>("local-problem");
 const localNote = byId<HTMLParagraphElement>("local-note");
 
+// Optional hosted tabletop.cv rail & sample elements (absent in standalone browser/demo/index.html).
+const hostedRail = document.getElementById("demo-rail");
+const railState = document.getElementById("rail-state");
+const railStateText = document.getElementById("rail-state-text");
+const railProgress = document.getElementById("rail-progress");
+const railChooseClip = document.getElementById("rail-choose-clip") as HTMLButtonElement | null;
+const railBackSample = document.getElementById("rail-back-sample") as HTMLButtonElement | null;
+const railHelp = document.getElementById("rail-help");
+const stageBadge = document.getElementById("stage-badge");
+const activeGameChip = document.getElementById("active-game-chip");
+const hostedGameTabs = document.getElementById("demo-game-tabs");
+const localToggle = document.getElementById("local-toggle") as HTMLButtonElement | null;
+const railFacts = document.getElementById("rail-facts");
+
 type Kind = "video" | "image";
 
 /** The release address in effect: what the model is loaded from. Empty when none is known. */
@@ -191,6 +206,18 @@ let localProblemText: string | null = null;
 let localChoice = 0;
 /** Where the pointer is over the picture, in viewport coordinates; null when it is elsewhere. */
 let pointer: { x: number; y: number } | null = null;
+/** Pinned card position in normalized [0..1] picture coordinates (touch tap-to-pin & desktop click). */
+let pinnedFrac: { x: number; y: number } | null = null;
+/** Auto-loaded sample example of the current hosted game (if any), and whether it is currently shown. */
+let sampleExample: Game["examples"][number] | null = null;
+let showingSample = false;
+/** Tracks whether the user manually toggled "Show detected boxes". */
+let userToggledBoxes = false;
+/** Primary non-local game(s) and local game when running in hosted rail mode. */
+let primaryHostedGame: Game | null = null;
+let localHostedGame: Game | null = null;
+let hostedGameButtons = new Map<string, HTMLButtonElement>();
+let sharedWeightsReadyOnce = false;
 /** What Details shows now: it is written again only when it changes. */
 let detailsShown: DetailsView | null = null;
 
@@ -222,6 +249,10 @@ function artCandidates(cardId: string): string[] {
       localArtUrls.set(found.path, url);
     }
     return [url];
+  }
+  if (showingSample && game?.sampleThumbs) {
+    const thumb = game.sampleThumbs[cardId];
+    if (thumb) return [new URL(thumb, location.href).href];
   }
   return hosted ? (game ? gameArtUrls(game, artByCard.get(cardId), location.href) : [])
     : artUrls(imageBaseInput.value.trim(), artByCard.get(cardId), location.href);
@@ -261,18 +292,54 @@ let artAll: string[] = [];
 let artBare: string | null = null;
 let artLeft: string[] = [];
 
-function draw(shown: Shown | null): void {
+/** Find the exact BoxResult in `analysis` corresponding to the hovered `shown` card. */
+function hoveredBoxOf(analysis: FrameAnalysis | null, shown: Shown | null): BoxResult | null {
+  if (!analysis || !shown) return null;
+  const fb = shown.frameBox;
+  for (const item of analysis.boxes) {
+    if (
+      item.face?.cardId === shown.cardId &&
+      Math.abs(item.box[0] - fb.x) < 1.5 &&
+      Math.abs(item.box[1] - fb.y) < 1.5 &&
+      Math.abs(item.box[2] - fb.width) < 1.5 &&
+      Math.abs(item.box[3] - fb.height) < 1.5
+    ) {
+      return item;
+    }
+  }
+  const cx = fb.x + fb.width / 2;
+  const cy = fb.y + fb.height / 2;
+  let best: BoxResult | null = null;
+  let bestDist = Infinity;
+  for (const item of analysis.boxes) {
+    if (item.face?.cardId !== shown.cardId) continue;
+    const dx = item.box[0] + item.box[2] / 2 - cx;
+    const dy = item.box[1] + item.box[3] / 2 - cy;
+    const d = dx * dx + dy * dy;
+    if (d < bestDist) {
+      bestDist = d;
+      best = item;
+    }
+  }
+  return best;
+}
+
+function draw(shown: Shown | null, hasQuadHighlight = false): void {
   if (!shown) {
     box.hidden = true;
     tooltip.hidden = true;
     shownCard = null;
     return;
   }
-  box.hidden = false;
-  box.style.left = `${shown.box.left}px`;
-  box.style.top = `${shown.box.top}px`;
-  box.style.width = `${shown.box.width}px`;
-  box.style.height = `${shown.box.height}px`;
+  // When the hovered card has a 4-corner quad, drawOutlines renders the rotated selection ring
+  // directly on the canvas so hover never shows a mismatched upright rectangle over a tilted card.
+  box.hidden = hasQuadHighlight;
+  if (!hasQuadHighlight) {
+    box.style.left = `${shown.box.left}px`;
+    box.style.top = `${shown.box.top}px`;
+    box.style.width = `${shown.box.width}px`;
+    box.style.height = `${shown.box.height}px`;
+  }
   tooltipName.textContent = shown.name;
   tooltipId.textContent = shown.cardId;
   if (shownCard !== shown.cardId) {
@@ -287,31 +354,138 @@ function draw(shown: Shown | null): void {
     else tooltipArt.removeAttribute("src");
   }
   tooltip.hidden = false;
-  const right = shown.box.left + shown.box.width + 8;
-  const fits = right + tooltip.offsetWidth <= window.innerWidth;
-  tooltip.style.left = `${Math.max(4, fits ? right : shown.box.left - tooltip.offsetWidth - 8)}px`;
-  tooltip.style.top = `${Math.max(4, Math.min(shown.box.top, window.innerHeight - tooltip.offsetHeight - 4))}px`;
+  const margin = 8;
+  const tipW = tooltip.offsetWidth;
+  const tipH = tooltip.offsetHeight;
+  const right = shown.box.left + shown.box.width + margin;
+  const left = shown.box.left - tipW - margin;
+  let tipLeft: number;
+  let tipTop: number;
+  if (right + tipW <= window.innerWidth - margin) {
+    tipLeft = right;
+    tipTop = Math.max(margin, Math.min(shown.box.top, window.innerHeight - tipH - margin));
+  } else if (left >= margin) {
+    tipLeft = left;
+    tipTop = Math.max(margin, Math.min(shown.box.top, window.innerHeight - tipH - margin));
+  } else {
+    // Narrow viewport (e.g. 390px phone): place centered above or below the card, clamped inside viewport.
+    const centered = shown.box.left + shown.box.width / 2 - tipW / 2;
+    tipLeft = Math.max(margin, Math.min(centered, window.innerWidth - tipW - margin));
+    const above = shown.box.top - tipH - margin;
+    const below = shown.box.top + shown.box.height + margin;
+    tipTop = above >= margin ? above : Math.max(margin, Math.min(below, window.innerHeight - tipH - margin));
+  }
+  tooltip.style.left = `${Math.round(tipLeft)}px`;
+  tooltip.style.top = `${Math.round(tipTop)}px`;
 }
 
-/** The outline of every detected box, when asked for. Each kind has a color and a line of its
- *  own: named faces solid, other faces dashed, anything else (a card back) dotted. */
-function drawOutlines(ready: boolean): void {
+/** The outline of every detected card or hand (when asked for), plus the rotated 4-corner hover
+ *  selection highlight for the active card under the pointer. */
+function drawOutlines(ready: boolean, hovered: BoxResult | null = null): void {
   const area = outlines.getBoundingClientRect();
-  outlines.width = Math.round(area.width);
-  outlines.height = Math.round(area.height);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  outlines.width = Math.max(1, Math.round(area.width * dpr));
+  outlines.height = Math.max(1, Math.round(area.height * dpr));
   const ctx = outlines.getContext("2d");
-  const analysis = ready && allBoxes.checked ? session?.analysis() : null;
-  if (!ctx || !analysis) return;
+  const analysis = ready ? session?.analysis() : null;
+  const hoveredHasQuad = hovered !== null && hovered.quad !== undefined && hovered.quad.length === 4;
+  if (!ctx || !analysis || (!allBoxes.checked && !hoveredHasQuad)) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
   const theme = getComputedStyle(document.documentElement);
-  const color = (name: string): string => theme.getPropertyValue(name).trim();
-  const sx = outlines.width / analysis.frame.width;
-  const sy = outlines.height / analysis.frame.height;
-  ctx.lineWidth = 2;
-  for (const item of analysis.boxes) {
-    ctx.strokeStyle = color(item.face === null ? "--muted" : item.face.accepted ? "--success" : "--warning");
-    ctx.setLineDash(item.face === null ? [2, 4] : item.face.accepted ? [] : [8, 4]);
-    ctx.strokeRect(item.box[0] * sx, item.box[1] * sy, item.box[2] * sx, item.box[3] * sy);
+  const color = (name: string, fallback: string): string => theme.getPropertyValue(name).trim() || fallback;
+  const sx = area.width / analysis.frame.width;
+  const sy = area.height / analysis.frame.height;
+
+  const tracePts = (pts: ReadonlyArray<readonly [number, number]>): void => {
+    ctx.beginPath();
+    ctx.moveTo(pts[0]![0], pts[0]![1]);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i]![0], pts[i]![1]);
+    ctx.closePath();
+  };
+
+  const strokeQuadItem = (item: BoxResult, highlight: boolean): void => {
+    const isHand = item.className === "hand";
+    const isNamed = item.face !== null && item.face.accepted;
+    const isUnnamedFace = item.face !== null && !item.face.accepted;
+    const stroke = isHand
+      ? color("--hold", color("--error", "#ff6b9d"))
+      : isNamed
+        ? color("--lock", color("--success", "#c4b5fd"))
+        : isUnnamedFace
+          ? color("--rot", color("--warning", "#5ce1e6"))
+          : color("--stage-muted", color("--muted", "#a4a0b3"));
+    const dash = isHand ? [7, 5] : isNamed ? [] : isUnnamedFace ? [8, 4] : [2, 4];
+
+    if (item.quad && item.quad.length === 4) {
+      const pts = item.quad.map(([x, y]) => [x * sx, y * sy] as const);
+      if (highlight) {
+        // Outer bright white selection ring expanded radially by 4.5px around the exact rotated quad.
+        const cx = pts.reduce((acc, p) => acc + p[0], 0) / 4;
+        const cy = pts.reduce((acc, p) => acc + p[1], 0) / 4;
+        const ring = pts.map(([qx, qy]) => {
+          const dx = qx - cx;
+          const dy = qy - cy;
+          const len = Math.hypot(dx, dy) || 1;
+          return [qx + (dx / len) * 4.5, qy + (dy / len) * 4.5] as const;
+        });
+        ctx.setLineDash([]);
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = "rgba(8, 7, 12, 0.78)";
+        tracePts(ring);
+        ctx.stroke();
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = "#f7f4fa";
+        tracePts(ring);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.lineWidth = highlight ? 4.8 : isNamed ? 4.2 : 3;
+      ctx.strokeStyle = "rgba(8, 7, 12, 0.72)";
+      ctx.lineJoin = "round";
+      tracePts(pts);
+      ctx.stroke();
+
+      ctx.setLineDash(dash);
+      ctx.lineWidth = highlight ? 2.6 : isNamed ? 2.2 : 1.7;
+      ctx.strokeStyle = stroke;
+      tracePts(pts);
+      ctx.stroke();
+
+      if (isNamed) {
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(pts[0]![0], pts[0]![1]);
+        ctx.lineTo(pts[1]![0], pts[1]![1]);
+        ctx.lineWidth = highlight ? 4 : 3.4;
+        ctx.lineCap = "round";
+        ctx.stroke();
+        ctx.fillStyle = highlight ? "#f7f4fa" : stroke;
+        for (const [px, py] of pts) {
+          ctx.beginPath();
+          ctx.arc(px, py, highlight ? 3.2 : 2.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else if (allBoxes.checked) {
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = stroke;
+      ctx.setLineDash(dash);
+      ctx.strokeRect(item.box[0] * sx, item.box[1] * sy, item.box[2] * sx, item.box[3] * sy);
+    }
+  };
+
+  if (allBoxes.checked) {
+    for (const item of analysis.boxes) {
+      if (item === hovered && hoveredHasQuad) continue;
+      strokeQuadItem(item, false);
+    }
   }
+  if (hoveredHasQuad && hovered) {
+    strokeQuadItem(hovered, true);
+  }
+  ctx.restore();
 }
 
 /** What the newest frame says, for the status strip. */
@@ -390,26 +564,44 @@ function detailsFile(): DetailsFile | null {
   };
 }
 
+/** Current viewport client box of the active media element (image or video). */
+function activePictureArea(): { left: number; top: number; width: number; height: number } | null {
+  const element = sessionOn === "video" ? video : image;
+  const area = pictureBox(element.getBoundingClientRect(), sourceSize(element), getComputedStyle(element).objectFit);
+  return area.width > 0 && area.height > 0 ? area : null;
+}
+
+/** Card at the pinned tap/click point (if any), converted back to current viewport coordinates. */
+function shownAtPinned(): Shown | null {
+  if (!pinnedFrac || !session) return null;
+  const area = activePictureArea();
+  if (!area) return null;
+  return session.at(area.left + pinnedFrac.x * area.width, area.top + pinnedFrac.y * area.height);
+}
+
 /** Write to the page what view.ts decides for the model and the file as they are now. */
 function render(): void {
   if (session) model = modelOf(address, session.status(), game?.models, localRelease !== null);
-  const shown = model.kind === "loaded" && media.kind === "shown" ? session?.atPointer() ?? null : null;
+  const shown = model.kind === "loaded" && media.kind === "shown" ? (session?.atPointer() ?? shownAtPinned()) : null;
   if (shown) named = true;
   // The "Your game" choice has no fixed address: it speaks as the local server's page does.
   const localGame = game?.local === true;
   const view = demoView(model, media, facts(), named, refused, hosted !== null && !localGame);
 
   // The model step leads the page while there is no model: it moves above the stage.
+  // In the hosted rail layout, #model stays inside its dedicated slot below the game bar.
   if (page.dataset.step !== view.step) {
     page.dataset.step = view.step;
-    if (view.step === "model") page.insertBefore(modelBlock, stage);
-    else page.insertBefore(modelBlock, statusLine);
+    if (!hostedRail) {
+      if (view.step === "model") page.insertBefore(modelBlock, stage);
+      else page.insertBefore(modelBlock, statusLine);
+    }
   }
   const leads = view.step === "model";
   // A hosted page with a release address has nothing to ask for: it says what went wrong, and offers Retry.
   modelIntro.hidden = !leads || (hosted !== null && (hosted.release !== null || (game !== null && !localGame)));
   modelCommand.hidden = !leads || hosted !== null;
-  modelLine.hidden = view.modelLine === null;
+  modelLine.hidden = hostedRail !== null || view.modelLine === null;
   setText(modelText, view.modelLine ?? "");
   changeModel.hidden = leads || model.kind === "failed" || hosted !== null;
   say(modelProblem, view.modelProblem);
@@ -422,6 +614,9 @@ function render(): void {
   // local server's page. The hosted page's other choices have none.
   localBlock.hidden = !(localGame || (hosted === null && showForm));
   localIntro.hidden = localGame;
+  if (hostedRail) {
+    modelBlock.hidden = !localGame && model.kind !== "failed";
+  }
   say(localProblem, localProblemText);
   say(localNote, localImagesText());
   changeModel.setAttribute("aria-expanded", String(showForm));
@@ -440,7 +635,7 @@ function render(): void {
   say(fileProblem, view.fileProblem);
   say(addressProblem, view.addressProblem);
   hint.hidden = !view.hint;
-  fileBar.hidden = !placeKept;
+  fileBar.hidden = !placeKept || hostedRail !== null;
   setText(fileName, view.fileName ?? "");
   setText(fileNote, chosen?.servedAt ? `opened from this page's address (${chosen.servedAt} on the local server)` : "");
 
@@ -454,8 +649,44 @@ function render(): void {
   }
   setText(strip, view.strip.map((part) => ` · ${part}`).join(""));
 
-  draw(view.ready ? shown : null);
-  drawOutlines(view.ready);
+  if (hostedRail && railState && railStateText) {
+    const f = facts();
+    railState.dataset.tone = view.state.tone;
+    const gameDisplay = game?.shortLabel ?? game?.label ?? "game";
+    let msg = view.state.text;
+    if (model.kind === "loading" && !localGame) {
+      if (model.phase === "preparing") {
+        msg = `Preparing ${gameDisplay} models...`;
+      } else {
+        msg = sharedWeightsReadyOnce
+          ? `Loading ${gameDisplay} bank (shared weights cached)...`
+          : `Loading ${gameDisplay} models (~32 MB, cached across games)...`;
+      }
+    } else if (view.ready) {
+      if (!localGame) sharedWeightsReadyOnce = true;
+      const isTouch = typeof window.matchMedia === "function" && window.matchMedia("(hover: none)").matches;
+      const action = isTouch ? "Tap any outlined card." : "Hover or click any outlined card.";
+      const epNote = f.detector === "wasm" && f.recognizer === "wasm" ? " (WebAssembly)" : "";
+      msg = `Ready${epNote}. ${action}`;
+    } else if (localGame && model.kind === "none") {
+      msg = "Choose your local release folder to begin.";
+    }
+    setText(railStateText, msg);
+    if (railProgress) railProgress.hidden = view.state.tone !== "busy";
+    if (railBackSample) railBackSample.hidden = sampleExample === null || showingSample;
+    if (stageBadge) {
+      stageBadge.hidden = !placeKept;
+      if (placeKept) {
+        setText(stageBadge, showingSample ? `Sample ${gameDisplay} frame` : (view.fileName ?? "Your file"));
+      }
+    }
+  }
+
+  const activeShown = view.ready ? shown : null;
+  const hoveredBox = hoveredBoxOf(view.ready ? (session?.analysis() ?? null) : null, activeShown);
+  const hasQuadHighlight = hoveredBox !== null && hoveredBox.quad !== undefined && hoveredBox.quad.length === 4;
+  draw(activeShown, hasQuadHighlight);
+  drawOutlines(view.ready, hoveredBox);
   const file = chosen && media.kind !== "none" ? { name: chosen.name, servedAt: chosen.servedAt } : null;
   setText(panel, panelLines(view, model, file, session?.status() ?? null, view.ready ? panelFrame() : null, shown).join("\n"));
 
@@ -505,8 +736,17 @@ function startSession(kind: Kind): void {
   const started = createSession(kind === "video" ? video : image, {
     // A release from a folder on this computer is read from its files, and nothing is fetched.
     ...(localRelease ? { releaseUrl: RELEASE_DOCUMENT, releaseFiles: localRelease.files } : { releaseUrl: address }),
-    ...(hosted ? { workerUrl: hostedWorkerUrl(), wasmPaths: new URL("lib/", location.href).href } : { workerUrl: new URL(WORKER_URL, location.href) }),
-    mode: alwaysOn.checked ? "always-on" : "pointer",
+    ...(!localRelease && game?.spatial ? { spatialUrl: new URL(game.spatial, location.href).href, spatialWatchdog: false } : {}),
+    ...(hosted
+      ? {
+          createWorker: createSharedDemoWorker,
+          reloadWorker: true,
+          wasmPaths: new URL("lib/", location.href).href,
+        }
+      : { workerUrl: new URL(WORKER_URL, location.href) }),
+    // On hosted static images (including the preloaded sample frame), run one automatic pass once
+    // loaded so detected card outlines appear immediately and first tap/hover responds at once.
+    mode: alwaysOn.checked || (hosted !== null && kind === "image") ? "always-on" : "pointer",
     ...(backend === null ? {} : { providers: [backend] }),
     onUpdate: () => {
       if (session !== started) return;
@@ -521,11 +761,43 @@ function startSession(kind: Kind): void {
 }
 
 let hostedWorker: string | null = null;
+let sharedDemoWorker: Worker | null = null;
+let sharedDemoActive: WorkerLike | null = null;
 
 /** The blob: URL a hosted page starts its worker from, made once. */
 function hostedWorkerUrl(): string {
   hostedWorker ??= URL.createObjectURL(new Blob([hostedWorkerScript(location.href)], { type: "text/javascript" }));
   return hostedWorker;
+}
+
+/** Reuse one warm module Worker across hosted game switches & image->video opens so compiled
+ *  WebGPU ONNX sessions and visited game banks stay hot in memory instead of recompiling. */
+function createSharedDemoWorker(): WorkerLike {
+  if (!sharedDemoWorker) {
+    const w = new Worker(hostedWorkerUrl(), { type: "module" });
+    w.onmessage = (event) => sharedDemoActive?.onmessage?.(event);
+    w.onerror = (event) => {
+      const target = sharedDemoActive;
+      sharedDemoActive = null;
+      if (sharedDemoWorker === w) sharedDemoWorker = null;
+      w.terminate();
+      target?.onerror?.(event);
+    };
+    sharedDemoWorker = w;
+  }
+  const w = sharedDemoWorker;
+  const like: WorkerLike = {
+    postMessage: (message, transfer) => w.postMessage(message, transfer ?? []),
+    terminate: () => {
+      if (sharedDemoActive === like) sharedDemoActive = null;
+      like.onmessage = null;
+      like.onerror = null;
+    },
+    onmessage: null,
+    onerror: null,
+  };
+  sharedDemoActive = like;
+  return like;
 }
 
 /**
@@ -653,6 +925,7 @@ function closeFile(): void {
   opening?.abort();
   opening = null;
   chosen = null;
+  showingSample = false;
   media = { kind: "none" };
   empty("video");
   empty("image");
@@ -661,11 +934,32 @@ function closeFile(): void {
   placeKept = false;
   named = false;
   pointer = null;
+  pinnedFrac = null;
 }
 
 /** One choice of the picker for each game, as radio buttons with a label each. */
 function buildPicker(games: Game[]): void {
   gamesBlock.hidden = false;
+  const remoteGames = games.filter((g) => g.local !== true);
+  primaryHostedGame = remoteGames[0] ?? null;
+  localHostedGame = games.find((g) => g.local === true) ?? null;
+  hostedGameButtons = new Map();
+  if (hostedGameTabs) {
+    hostedGameTabs.replaceChildren();
+    for (const one of remoteGames) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "demo-game-tab";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", "false");
+      btn.dataset.gameId = one.id;
+      btn.textContent = one.shortLabel ?? one.label;
+      btn.title = one.label;
+      btn.addEventListener("click", () => chooseGame(one));
+      hostedGameTabs.append(btn);
+      hostedGameButtons.set(one.id, btn);
+    }
+  }
   for (const one of games) {
     const label = document.createElement("label");
     label.className = "choice";
@@ -682,10 +976,17 @@ function buildPicker(games: Game[]): void {
     label.append(input, text);
     gameChoices.append(label);
   }
+  if (localToggle && primaryHostedGame && localHostedGame) {
+    localToggle.hidden = false;
+    localToggle.addEventListener("click", () => {
+      if (game?.local) chooseGame(primaryHostedGame!);
+      else chooseGame(localHostedGame!);
+    });
+  }
 }
 
 /** Open an example file of the game, from the site, as if it had been chosen. */
-async function openExample(example: Game["examples"][number]): Promise<void> {
+async function openExample(example: Game["examples"][number], isSample = false): Promise<void> {
   const name = example.path.split("/").pop() ?? example.path;
   const request = exampleRequest.start();
   let blob: Blob;
@@ -696,12 +997,15 @@ async function openExample(example: Game["examples"][number]): Promise<void> {
   } catch (error) {
     // A request that was ended says nothing: what is on the page now is not its business.
     if (!request.current()) return;
+    showingSample = false;
     chosen = { blob: new Blob(), name, servedAt: null };
     media = { kind: "unfetched", name, reason: error instanceof Error ? error.message : String(error) };
     render();
     return;
   }
   if (!request.current()) return;
+  showingSample = isSample;
+  pinnedFrac = null;
   openFile({ blob, name, servedAt: null });
 }
 
@@ -712,8 +1016,32 @@ function chooseGame(chosenGame: Game): void {
   game = chosenGame;
   // Nothing chosen on this computer for the game before is kept: its files, its images and their blob: URLs.
   forgetLocal();
+  if (chosenGame.local !== true) primaryHostedGame = chosenGame;
   const radio = document.getElementById(`game-${chosenGame.id}`) as HTMLInputElement | null;
   if (radio) radio.checked = true;
+  if (activeGameChip) setText(activeGameChip, chosenGame.label);
+  for (const [id, btn] of hostedGameButtons) {
+    btn.setAttribute("aria-selected", String(id === chosenGame.id));
+  }
+  if (localToggle && primaryHostedGame && localHostedGame) {
+    const inLocal = chosenGame.local === true;
+    localToggle.setAttribute("aria-expanded", String(inLocal));
+    setText(
+      localToggle,
+      inLocal
+        ? `Back to ${primaryHostedGame.shortLabel ?? primaryHostedGame.label}`
+        : "Load another game...",
+    );
+  }
+  if (railHelp) {
+    const short = chosenGame.shortLabel ?? chosenGame.label;
+    setText(
+      railHelp,
+      chosenGame.local === true
+        ? "Choose your local release folder above, then drop a video or screenshot here."
+        : `Drop any ${short} video or screenshot on the frame. Starts recognizing live, no extra files needed.`,
+    );
+  }
   gameSourceLine.hidden = chosenGame.release === null;
   setText(gameSourceLine, chosenGame.release === null ? "" : gameSource(chosenGame.release, location.href));
   if (chosenGame.local) {
@@ -729,16 +1057,37 @@ function chooseGame(chosenGame: Game): void {
   setText(gameCreditLink, chosenGame.credit?.text ?? "");
   if (chosenGame.credit) gameCreditLink.href = chosenGame.credit.href;
   else gameCreditLink.removeAttribute("href");
-  gameExamples.replaceChildren(...chosenGame.examples.map((example) => {
+  if (railFacts) {
+    const items: HTMLLIElement[] = [];
+    for (const note of chosenGame.notes) {
+      const li = document.createElement("li");
+      li.textContent = note;
+      items.push(li);
+    }
+    if (chosenGame.credit) {
+      const li = document.createElement("li");
+      const a = document.createElement("a");
+      a.href = chosenGame.credit.href;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = chosenGame.credit.text;
+      li.append(a);
+      items.push(li);
+    }
+    railFacts.replaceChildren(...items);
+  }
+  const manualExamples = chosenGame.examples.filter((example) => example.autoLoad !== true);
+  gameExamples.replaceChildren(...manualExamples.map((example) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "button";
     button.dataset.example = example.path;
     button.textContent = example.label;
-    button.addEventListener("click", () => void openExample(example));
+    button.addEventListener("click", () => void openExample(example, false));
     return button;
   }));
-  gameExamples.hidden = chosenGame.examples.length === 0;
+  gameExamples.hidden = manualExamples.length === 0;
+  sampleExample = chosenGame.examples.find((example) => example.autoLoad === true) ?? null;
   session?.stop();
   session = null;
   closeFile();
@@ -749,7 +1098,13 @@ function chooseGame(chosenGame: Game): void {
   address = chosenGame.release === null ? "" : new URL(chosenGame.release, location.href).href;
   releaseInput.value = address;
   formOpen = false;
+  if (sampleExample && !userToggledBoxes) {
+    allBoxes.checked = true;
+  }
   startSession("image");
+  if (sampleExample) {
+    void openExample(sampleExample, true);
+  }
 }
 
 /** What the model step says on the "Your game" choice, before a folder is chosen. */
@@ -810,10 +1165,16 @@ fileInput.addEventListener("change", () => {
   fileInput.value = "";
   if (file) {
     exampleRequest.cancel();
+    showingSample = false;
+    pinnedFrac = null;
     openFile({ blob: file, name: file.name, servedAt: null });
   }
 });
 changeFile.addEventListener("click", () => fileInput.click());
+railChooseClip?.addEventListener("click", () => fileInput.click());
+railBackSample?.addEventListener("click", () => {
+  if (sampleExample) void openExample(sampleExample, true);
+});
 
 // The stage is the drop zone, with or without a file on show. A file dropped beside it is not
 // opened by the browser in place of this page.
@@ -830,6 +1191,8 @@ stage.addEventListener("drop", (event) => {
   const file = event.dataTransfer?.files[0];
   if (file) {
     exampleRequest.cancel();
+    showingSample = false;
+    pinnedFrac = null;
     openFile({ blob: file, name: file.name, servedAt: null });
   }
 });
@@ -871,7 +1234,10 @@ changeModel.addEventListener("click", () => {
 });
 backendSelect.addEventListener("change", restart);
 alwaysOn.addEventListener("change", restart);
-allBoxes.addEventListener("change", render);
+allBoxes.addEventListener("change", () => {
+  userToggledBoxes = true;
+  render();
+});
 imageBaseInput.addEventListener("change", () => {
   flatImages = false;
   // An image base typed takes the place of an image folder chosen.
@@ -903,18 +1269,49 @@ tooltipArt.addEventListener("load", () => {
   // A bare name that loaded after the path with its folders failed: the folder is flat.
   if (artBare !== null) flatImages = tooltipArt.src === artBare;
   say(imageNote, null);
+  // Re-clamp tooltip position once enlarged card art finishes decoding and expands tooltip height.
+  if (!tooltip.hidden && session) render();
 });
 
-// The pointer over the picture, for the row of the box under it in Details.
+// The pointer over the picture, for desktop hover + touch/click tap-to-pin + Details row highlight.
 for (const element of [video, image] as HTMLElement[]) {
   element.addEventListener("pointermove", (event) => {
-    pointer = { x: event.clientX, y: event.clientY };
+    if (event.pointerType === "mouse") {
+      pinnedFrac = null;
+      pointer = { x: event.clientX, y: event.clientY };
+    }
   });
-  element.addEventListener("pointerleave", () => {
-    pointer = null;
+  element.addEventListener("pointerleave", (event) => {
+    if (event.pointerType === "mouse") {
+      pointer = null;
+      render();
+    }
+  });
+  element.addEventListener("click", (event) => {
+    const area = activePictureArea();
+    if (!area || !session) return;
+    const hit = session.at(event.clientX, event.clientY);
+    if (hit) {
+      pinnedFrac = {
+        x: (event.clientX - area.left) / area.width,
+        y: (event.clientY - area.top) / area.height,
+      };
+      pointer = { x: event.clientX, y: event.clientY };
+    } else {
+      pinnedFrac = null;
+      pointer = null;
+    }
     render();
   });
 }
+document.addEventListener("click", (event) => {
+  if (pinnedFrac === null) return;
+  const target = event.target;
+  if (target instanceof Node && picture.contains(target)) return;
+  pinnedFrac = null;
+  pointer = null;
+  render();
+});
 
 // Copy diagnostics copies the text panel, whole, for a bug report. Where the browser refuses
 // the clipboard, the text is opened and selected, to copy by hand.

@@ -4,17 +4,24 @@
 // In Python: cardvision/recognize (crops.py, accept.py, recognizer.py).
 
 import { type AABB, type Candidate, iou, nonMaxSuppression, type Rect } from "./boxes.js";
-import { DEFAULT_MIN_CROP_PX } from "./detector/decode.js";
+import { DEFAULT_MIN_CROP_PX, validBox } from "./detector/decode.js";
 import type { Frame } from "./detector/detector.js";
-import type { BatchEmbedder } from "./embedder.js";
+import { warpQuadRgba } from "./detector/quad.js";
+import type { BatchEmbedder, SpatialBatchResult } from "./embedder.js";
 import { rotateTensor90, toContractTensor } from "./preprocess.js";
 import { evidenceToJson, fuseRow, type GeometricEvidence } from "./geometric/fusion.js";
 import type { GeometricStage, VerifyItem } from "./geometric/stage.js";
-import type { AcceptRule, EmbeddingRecognizer, ScoredMatch } from "./recognizer.js";
+import type { AcceptRule, AllowlistOptions, EmbeddingRecognizer, ScoredMatch, TopKCandidate } from "./recognizer.js";
+import type { SpatialStage } from "./spatial/stage.js";
+import { computeHandVisibilityMask, type OccluderRegion } from "./spatial/mask.js";
 import { outlineRect, tiltedRects, type TiltedRetrySettings } from "./tilt.js";
 
 /** Among boxes whose look reaches tau, one that overlaps a better one by this much is dropped. */
 export const ACCEPTED_NMS_IOU = 0.3;
+
+/** Quad outlines tilted less than this many degrees snap to axis-aligned for display/hit-test
+ *  (recognition still warps the exact 4-corner quad), avoiding crooked boxes on upright cards. */
+export const QUAD_OUTLINE_MIN_TILT = 6;
 
 /**
  * Cut a fractional box out of a frame. The convention is truncation: each of the four edges is
@@ -136,6 +143,8 @@ export interface ScoredProposal {
   /** With the tilted retry, on a face it would have tried but its cap (`maxFacesPerFrame`) left
    *  out on this frame: true. The face is answered by its upright look. Absent otherwise. */
   tiltedSkipped?: true;
+  /** Optional top-K distinct-identity candidates when `topK` > 0 was requested. */
+  topK?: readonly TopKCandidate[];
 }
 
 /** What the tilted retry did with one face (Python: `TiltedOutcome.to_json`). */
@@ -175,6 +184,10 @@ export interface ScoredFrame {
   /** The stage's error when it failed on this frame. The frame is then answered exactly as
    *  without a stage, and the caller turns the stage off. */
   geometricError?: unknown;
+  /** With a spatial stage: the time it took on this frame, in ms. Absent without one, and when it failed. */
+  spatialMs?: number;
+  /** The spatial stage's error when it failed on this frame (e.g., Range fetch failure). */
+  spatialError?: unknown;
   /** With the tilted retry: its time on this frame, in ms. Absent without it, and when it failed. */
   tiltedMs?: number;
   /** The tilted retry's error when it failed on this frame. The frame is then answered as
@@ -255,6 +268,53 @@ export function keepAfterNms(
  * With `rotatedOutlines`, every proposal whose score reaches tau carries its card's `outline`,
  * from the same crop; nothing else changes.
  */
+/** Optional subset, cache, allowlist, and top-K controls for `recognizeFrame`. */
+export interface RecognizeSubsetOptions {
+  /** When set, only face indices (in `faces`, after minCropPx filtering) in this set are
+   *  embedded; others reuse `cachedProposals` or stay lightweight unverified placeholders. */
+  onlyIndices?: ReadonlySet<number>;
+  /** Already-recognized proposals keyed by face index (e.g., from an earlier focus pass or
+   *  16x16 crop-diff cache) to merge without re-embedding. */
+  cachedProposals?: ReadonlyMap<number, ScoredProposal>;
+  /** Optional candidate-set restriction or soft prior applied during bank scoring. */
+  allowlist?: AllowlistOptions;
+  /** When > 0, populate `proposal.topK` with the top-K distinct-identity candidates. */
+  topK?: number;
+  /** Optional card-id -> name map used to populate `TopKCandidate.name`. */
+  names?: ReadonlyMap<string, string>;
+  /** Optional physical occluder boxes/quads (e.g. `cls === 2` hands) used to mask occluded
+   *  patch cells automatically when `SpatialStage` verifies a card. */
+  occluders?: readonly OccluderRegion[];
+}
+
+/** Check cropped integer width/height without allocating RGBA pixels. */
+function cropDimensions(frame: Frame, box: AABB): { width: number; height: number } {
+  const x0 = Math.max(0, Math.floor(box.x));
+  const y0 = Math.max(0, Math.floor(box.y));
+  const x1 = Math.min(frame.width, Math.floor(box.x + box.width));
+  const y1 = Math.min(frame.height, Math.floor(box.y + box.height));
+  return { width: Math.max(0, x1 - x0), height: Math.max(0, y1 - y0) };
+}
+
+function unverifiedPlaceholder(face: Candidate): ScoredProposal {
+  return {
+    aabb: face.aabb,
+    rect: face.rect,
+    detectorScore: face.score,
+    topId: "",
+    identity: "",
+    displayId: "",
+    score: -2,
+    margin: 0,
+    orientation: 0,
+    retried: false,
+    tauPassed: false,
+    accepted: false,
+    embedding: null,
+    unverified: true,
+  };
+}
+
 export async function recognizeFrame(
   frame: Frame,
   embedder: BatchEmbedder,
@@ -265,16 +325,87 @@ export async function recognizeFrame(
   tilted: TiltedRun | null = null,
   rotatedOutlines = false,
   geometricFocus?: { x: number; y: number } | null,
+  subset?: RecognizeSubsetOptions,
+  spatial: SpatialStage | null = null,
 ): Promise<ScoredFrame> {
   const contract = recognizer.preprocessing;
   const rule = recognizer.rule;
   const n = contract.size;
   const dim = recognizer.dim;
+  const allKept: Candidate[] = [];
+  for (const face of faces) {
+    const { width, height } = cropDimensions(frame, face.aabb);
+    if (width < minCropPx || height < minCropPx) continue;
+    allKept.push(face);
+  }
+  if (allKept.length === 0) {
+    return { proposals: [], kept: [], retried: 0, embeddings: 0, ...(stage ? { geometricMs: 0 } : {}), ...(tilted ? { tiltedMs: 0 } : {}) };
+  }
+
+  const allowlistOpts = subset?.allowlist;
+  const topKCount = subset?.topK !== undefined && subset.topK > 0 ? Math.floor(subset.topK) : 0;
+  const namesMap = subset?.names;
+  const occluders = subset?.occluders;
+  const scoringSub: RecognizeSubsetOptions | undefined =
+    allowlistOpts !== undefined || topKCount > 0 || (occluders !== undefined && occluders.length > 0)
+      ? {
+          ...(allowlistOpts !== undefined ? { allowlist: allowlistOpts } : {}),
+          ...(topKCount > 0 ? { topK: topKCount } : {}),
+          ...(namesMap !== undefined ? { names: namesMap } : {}),
+          ...(occluders !== undefined && occluders.length > 0 ? { occluders } : {}),
+        }
+      : undefined;
+
+  // Subset fast path: embed only faces in `onlyIndices` that are not already in `cachedProposals`,
+  // then merge with cached proposals and lightweight unverified placeholders so `proposals.length === allKept.length`.
+  if (subset && (subset.onlyIndices !== undefined || (subset.cachedProposals && subset.cachedProposals.size > 0))) {
+    const only = subset.onlyIndices;
+    const cached = subset.cachedProposals;
+    const activeIndices: number[] = [];
+    for (let i = 0; i < allKept.length; i++) {
+      if (cached?.has(i)) continue;
+      if (only !== undefined && !only.has(i)) continue;
+      activeIndices.push(i);
+    }
+    const activeFaces = activeIndices.map((i) => allKept[i]!);
+    const activeScored =
+      activeFaces.length > 0
+        ? await recognizeFrame(frame, embedder, recognizer, activeFaces, minCropPx, stage, tilted, rotatedOutlines, geometricFocus, scoringSub, spatial)
+        : { proposals: [], kept: [], retried: 0, embeddings: 0, ...(stage ? { geometricMs: 0 } : {}), ...(tilted ? { tiltedMs: 0 } : {}) };
+    const activeMap = new Map<number, ScoredProposal>();
+    activeIndices.forEach((origIdx, pos) => activeMap.set(origIdx, activeScored.proposals[pos]!));
+    const merged: ScoredProposal[] = allKept.map((face, i) => {
+      const hit = activeMap.get(i) ?? cached?.get(i);
+      return hit ?? unverifiedPlaceholder(face);
+    });
+    let mergedBase: { proposals: ScoredProposal[]; kept: number[] } | undefined;
+    if (activeScored.base) {
+      const baseMap = new Map<number, ScoredProposal>();
+      activeIndices.forEach((origIdx, pos) => baseMap.set(origIdx, activeScored.base!.proposals[pos]!));
+      const baseProposals = allKept.map((face, i) => baseMap.get(i) ?? cached?.get(i) ?? unverifiedPlaceholder(face));
+      mergedBase = { proposals: baseProposals, kept: keepAfterNms(baseProposals, nmsPreOrder(baseProposals)) };
+    }
+    return {
+      proposals: merged,
+      kept: keepAfterNms(merged, nmsPreOrder(merged)),
+      retried: activeScored.retried,
+      embeddings: activeScored.embeddings,
+      ...(activeScored.geometricMs !== undefined ? { geometricMs: activeScored.geometricMs } : {}),
+      ...(activeScored.spatialMs !== undefined ? { spatialMs: activeScored.spatialMs } : {}),
+      ...(activeScored.tiltedMs !== undefined ? { tiltedMs: activeScored.tiltedMs } : {}),
+      ...(mergedBase ? { base: mergedBase } : {}),
+      ...(activeScored.geometricError !== undefined ? { geometricError: activeScored.geometricError } : {}),
+      ...(activeScored.spatialError !== undefined ? { spatialError: activeScored.spatialError } : {}),
+      ...(activeScored.tiltedError !== undefined ? { tiltedError: activeScored.tiltedError } : {}),
+    };
+  }
+
   const tensors: Float32Array[] = [];
   const kept: Candidate[] = [];
   const crops: Array<{ rgba: Uint8ClampedArray; width: number; height: number }> = [];
-  for (const face of faces) {
-    const crop = cropRgba(frame, face.aabb);
+  for (const face of allKept) {
+    if (face.quad !== undefined && !validBox(face.aabb, frame.width, frame.height, minCropPx)) continue;
+    const crop = face.quad !== undefined ? warpQuadRgba(frame, face.quad, n, true) : cropRgba(frame, face.aabb);
     const { rgba, width, height } = crop;
     if (width < minCropPx || height < minCropPx) continue;
     tensors.push(toContractTensor(rgba, width, height, contract));
@@ -286,9 +417,17 @@ export async function recognizeFrame(
   const plane = 3 * n * n;
   const batch = new Float32Array(kept.length * plane);
   for (let i = 0; i < tensors.length; i++) batch.set(tensors[i]!, i * plane);
-  const embs = await embedder.embedBatch(batch, kept.length);
+  const useSpatial = spatial !== null && stage === null && typeof embedder.embedBatchWithSpatial === "function";
+  let embs: Float32Array;
+  let uprightSpatial: SpatialBatchResult | null = null;
+  if (useSpatial) {
+    uprightSpatial = await embedder.embedBatchWithSpatial!(batch, kept.length);
+    embs = uprightSpatial.embeddings;
+  } else {
+    embs = await embedder.embedBatch(batch, kept.length);
+  }
 
-  const uprights = kept.map((_, i) => recognizer.matchScored(embs, i * dim));
+  const uprights = kept.map((_, i) => recognizer.matchScored(embs, i * dim, allowlistOpts));
   // The turned looks are wanted exactly for the proposals whose upright look is not accepted:
   // embed them all in one batch before choosing.
   const retry: number[] = [];
@@ -297,13 +436,19 @@ export async function recognizeFrame(
   }
   const slotOf = new Map<number, number>(retry.map((i, j) => [i, j]));
   let turnedEmbs: Float32Array | null = null;
+  let turnedSpatial: SpatialBatchResult | null = null;
   if (retry.length > 0) {
     const turned = new Float32Array(retry.length * 3 * plane);
     for (let j = 0; j < retry.length; j++) {
       const t = tensors[retry[j]!]!;
       for (let k = 1; k <= 3; k++) turned.set(rotateTensor90(t, k, n), (j * 3 + k - 1) * plane);
     }
-    turnedEmbs = await embedder.embedBatch(turned, retry.length * 3);
+    if (useSpatial) {
+      turnedSpatial = await embedder.embedBatchWithSpatial!(turned, retry.length * 3);
+      turnedEmbs = turnedSpatial.embeddings;
+    } else {
+      turnedEmbs = await embedder.embedBatch(turned, retry.length * 3);
+    }
   }
   /** Where proposal i's look at orientation k (1 to 3) sits in `turnedEmbs`. */
   const turnedOffset = (i: number, k: number): number => {
@@ -315,7 +460,7 @@ export async function recognizeFrame(
   const choices = kept.map((_, i) =>
     chooseLook(
       uprights[i]!,
-      () => [1, 2, 3].map((k) => recognizer.matchScored(turnedEmbs!, turnedOffset(i, k))) as [ScoredMatch, ScoredMatch, ScoredMatch],
+      () => [1, 2, 3].map((k) => recognizer.matchScored(turnedEmbs!, turnedOffset(i, k), allowlistOpts)) as [ScoredMatch, ScoredMatch, ScoredMatch],
       rule,
     ),
   );
@@ -324,7 +469,7 @@ export async function recognizeFrame(
     choices[i]!.orientation === 0 ? { embs, off: i * dim } : { embs: turnedEmbs!, off: turnedOffset(i, choices[i]!.orientation) };
 
   // The geometric stage, on every crop it applies to, in one batch.
-  const fusedLooks = new Map<number, { match: ScoredMatch; geometric: GeometricEvidence }>();
+  const fusedLooks = new Map<number, { match: ScoredMatch; geometric: GeometricEvidence; row: Float64Array }>();
   let geometricMs: number | undefined;
   let geometricError: unknown;
   let failed = false;
@@ -346,7 +491,7 @@ export async function recognizeFrame(
           continue;
         }
         const { embs: source, off } = chosenAt(i);
-        const row = recognizer.scoreRow(source, off);
+        const row = recognizer.scoreRow(source, off, allowlistOpts);
         which.push(i);
         rows.push(row);
         items.push({ ...crops[i]!, ranked: recognizer.rankCards(row) });
@@ -363,6 +508,7 @@ export async function recognizeFrame(
           fusedLooks.set(i, {
             match,
             geometric: evidenceToJson({ topId: before.topId, similarity: before.similarity, margin: before.margin, accepted: lookAccepted(before, rule) }, result),
+            row: fused,
           });
         });
       }
@@ -376,9 +522,90 @@ export async function recognizeFrame(
       geometricMs = undefined;
     }
   }
+  let spatialMs: number | undefined;
+  let spatialError: unknown;
+  let spatialFailed = false;
+  if (!stage && useSpatial && spatial !== null && uprightSpatial !== null) {
+    try {
+      const t0 = performance.now();
+      const spStride = uprightSpatial.channels * uprightSpatial.gridH * uprightSpatial.gridW;
+      const spatialTasks: Array<{
+        i: number;
+        before: ScoredMatch;
+        row: Float64Array;
+        ranked: ReadonlyArray<{ cardId: string; cosine: number }>;
+        spBuf: Float32Array;
+        spOff: number;
+        spGridH: number;
+        spGridW: number;
+        visibilityMask: Float32Array | null;
+      }> = [];
+      for (let i = 0; i < kept.length; i++) {
+        const before = choices[i]!.match;
+        if (!spatial.applies(null, lookAccepted(before, rule))) continue;
+        const { embs: source, off } = chosenAt(i);
+        const row = recognizer.scoreRow(source, off, allowlistOpts);
+        const ori = choices[i]!.orientation;
+        let spBuf: Float32Array;
+        let spOff: number;
+        let spGridH: number;
+        let spGridW: number;
+        if (ori === 0) {
+          spBuf = uprightSpatial.spatial;
+          spOff = i * spStride;
+          spGridH = uprightSpatial.gridH;
+          spGridW = uprightSpatial.gridW;
+        } else {
+          const slot = slotOf.get(i)!;
+          spBuf = turnedSpatial!.spatial;
+          spOff = (slot * 3 + ori - 1) * spStride;
+          spGridH = turnedSpatial!.gridH;
+          spGridW = turnedSpatial!.gridW;
+        }
+        const visibilityMask =
+          occluders !== undefined && occluders.length > 0
+            ? computeHandVisibilityMask(kept[i]!.aabb, occluders, spGridH, spGridW, {
+                ...(kept[i]!.quad !== undefined ? { faceQuad: kept[i]!.quad } : {}),
+                orientation: ori,
+              })
+            : null;
+        spatialTasks.push({ i, before, row, ranked: recognizer.rankCards(row), spBuf, spOff, spGridH, spGridW, visibilityMask });
+      }
+      if (spatialTasks.length > 0) {
+        await spatial.prefetchCandidates(spatialTasks);
+      }
+      for (const task of spatialTasks) {
+        const result = await spatial.verifyFeaturesAsync(
+          task.spBuf,
+          task.ranked,
+          task.spOff,
+          task.spGridH,
+          task.spGridW,
+          task.visibilityMask,
+        );
+        const fused = fuseRow(task.row, result.candidates, (cardId) => recognizer.columnsOf(cardId));
+        const look = spatial.reorder ? recognizer.lookOf(fused) : recognizer.lookWithin(fused, recognizer.lookOf(task.row).row);
+        const { row: _top, ...match } = look;
+        fusedLooks.set(task.i, {
+          match,
+          geometric: evidenceToJson(
+            { topId: task.before.topId, similarity: task.before.similarity, margin: task.before.margin, accepted: lookAccepted(task.before, rule) },
+            result,
+          ),
+          row: fused,
+        });
+      }
+      spatialMs = performance.now() - t0;
+    } catch (error) {
+      spatialFailed = true;
+      spatialError = error;
+      fusedLooks.clear();
+      spatialMs = undefined;
+    }
+  }
 
   // The tilted retry, on the faces still not accepted, in one batch.
-  const tiltedLooks = new Map<number, { match: ScoredMatch | null; evidence: TiltedEvidence }>();
+  const tiltedLooks = new Map<number, { match: ScoredMatch | null; evidence: TiltedEvidence; embs?: Float32Array; off?: number }>();
   let tiltedMs: number | undefined;
   let tiltedError: unknown;
   let tiltedFailed = false;
@@ -391,7 +618,12 @@ export async function recognizeFrame(
       const { scales, maxFacesPerFrame } = tilted.settings;
       const current = (i: number): ScoredMatch => fusedLooks.get(i)?.match ?? choices[i]!.match;
       const ordered = tiltedOrder(
-        kept.map((face, i) => ({ aabb: face.aabb, similarity: choices[i]!.match.similarity, accepted: unverified.has(i) || lookAccepted(current(i), rule) })),
+        kept.map((face, i) => ({
+          aabb: face.aabb,
+          similarity: choices[i]!.match.similarity,
+          // Quad faces were already perspective-rectified by the detector's 4 corners.
+          accepted: face.quad !== undefined || unverified.has(i) || lookAccepted(current(i), rule),
+        })),
         // A stage that failed on this frame leaves the frame answered as with the option off.
         geometricFocus !== undefined && group === null ? null : (tilted.focus ?? null),
       );
@@ -415,13 +647,15 @@ export async function recognizeFrame(
         const rectEmbs = await embedder.embedBatch(batch, tiltedEmbeddings);
         which.forEach((i, j) => {
           const before = current(i);
-          let best: { q: number; match: ScoredMatch } | null = null;
+          let best: { q: number; match: ScoredMatch; off: number } | null = null;
           for (let q = 0; q < scales.length; q++) {
-            const match = recognizer.matchScored(rectEmbs, (j * scales.length + q) * dim);
-            if (lookAccepted(match, rule) && (best === null || match.similarity > best.match.similarity)) best = { q, match };
+            const off = (j * scales.length + q) * dim;
+            const match = recognizer.matchScored(rectEmbs, off, allowlistOpts);
+            if (lookAccepted(match, rule) && (best === null || match.similarity > best.match.similarity)) best = { q, match, off };
           }
           tiltedLooks.set(i, {
             match: best ? best.match : null,
+            ...(best ? { embs: rectEmbs, off: best.off } : {}),
             evidence: { tilt: tilts[j]!, scale: best ? scales[best.q]! : null, before: { topId: before.topId, similarity: before.similarity, margin: before.margin } },
           });
         });
@@ -442,10 +676,20 @@ export async function recognizeFrame(
   const outlineOf = (i: number): Rect => {
     let rect = outlines.get(i);
     if (rect === undefined) {
-      const { aabb } = kept[i]!;
-      const crop = crops[i]!;
-      const { tilt, w, h } = outlineRect({ data: crop.rgba, width: crop.width, height: crop.height }, aabb.width, aabb.height);
-      rect = { cx: aabb.x + aabb.width / 2, cy: aabb.y + aabb.height / 2, w, h, angle: tilt };
+      if (kept[i]!.quad !== undefined) {
+        const qr = kept[i]!.rect;
+        if (Math.abs(qr.angle) < QUAD_OUTLINE_MIN_TILT) {
+          const { aabb } = kept[i]!;
+          rect = { cx: aabb.x + aabb.width / 2, cy: aabb.y + aabb.height / 2, w: aabb.width, h: aabb.height, angle: 0 };
+        } else {
+          rect = qr;
+        }
+      } else {
+        const { aabb } = kept[i]!;
+        const crop = crops[i]!;
+        const { tilt, w, h } = outlineRect({ data: crop.rgba, width: crop.width, height: crop.height }, aabb.width, aabb.height);
+        rect = { cx: aabb.x + aabb.width / 2, cy: aabb.y + aabb.height / 2, w, h, angle: tilt };
+      }
       outlines.set(i, rect);
     }
     return rect;
@@ -468,6 +712,17 @@ export async function recognizeFrame(
         const { embs: source, off } = chosenAt(i);
         embedding = source.slice(off, off + dim);
       }
+      let topK: TopKCandidate[] | undefined;
+      if (fused && topKCount > 0 && !skipped) {
+        if (tiltedLook?.match && tiltedLook.embs && tiltedLook.off !== undefined) {
+          topK = recognizer.topK(tiltedLook.embs, tiltedLook.off, topKCount, allowlistOpts, namesMap);
+        } else if (fusedLook) {
+          topK = recognizer.topKFromRow(fusedLook.row, topKCount, namesMap, recognizer.boostContextOf(allowlistOpts));
+        } else {
+          const { embs: source, off } = chosenAt(i);
+          topK = recognizer.topK(source, off, topKCount, allowlistOpts, namesMap);
+        }
+      }
       scored.push({
         aabb: kept[i]!.aabb,
         rect: kept[i]!.rect,
@@ -487,13 +742,14 @@ export async function recognizeFrame(
         ...(tiltedLook ? { tilted: tiltedLook.evidence } : {}),
         ...(fused && capped.has(i) && !tiltedLook ? { tiltedSkipped: true as const } : {}),
         ...(rotatedOutlines && tauPassed ? { outline: outlineOf(i) } : {}),
+        ...(topK !== undefined ? { topK } : {}),
       });
     }
     return scored;
   };
 
   const scored = proposalsOf(true);
-  const ran = (stage !== null && !failed) || (tilted !== null && !tiltedFailed);
+  const ran = (stage !== null && !failed) || (useSpatial && spatial !== null && !spatialFailed) || (tilted !== null && !tiltedFailed);
   const base = ran ? proposalsOf(false) : null;
   return {
     proposals: scored,
@@ -501,9 +757,11 @@ export async function recognizeFrame(
     retried: retry.length,
     embeddings: kept.length + 3 * retry.length + tiltedEmbeddings,
     ...(geometricMs !== undefined ? { geometricMs } : {}),
+    ...(spatialMs !== undefined ? { spatialMs } : {}),
     ...(tiltedMs !== undefined ? { tiltedMs } : {}),
     ...(base ? { base: { proposals: base, kept: keepAfterNms(base, nmsPreOrder(base)) } } : {}),
     ...(failed ? { geometricError } : {}),
+    ...(spatialFailed ? { spatialError } : {}),
     ...(tiltedFailed ? { tiltedError } : {}),
   };
 }

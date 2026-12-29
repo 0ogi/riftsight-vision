@@ -14,8 +14,8 @@ These are the public surface: changed only as [versioning](#versioning) and
   `check-catalog`, `check-bank-art`, `build-bank`, `infer`, `build-release`, `verify-release`,
   `convert-release`, `make-composites`, `fetch-textures`, `train-recognizer`, `train-detector`,
   `export`, `evaluate`, `calibrate`, `check-refresh`, `build-features`, `pack-features`,
-  `validate-manifest`, `fetch`, `record-reachable` and `assign-roles`. `cdn` and `refresh` are
-  [experimental](#experimental) and not part of this promise. Report text meant for
+  `validate-manifest`, `fetch`, `record-reachable` and `assign-roles`. `cdn`, `refresh`,
+  `build-spatial`, `pack` and `serve` are [experimental](#experimental) and not part of this promise. Report text meant for
   people may be reworded; the object `next --json` prints keeps its fields and ids, and changes
   its `schemaVersion` when its shape changes.
 - **The files a release is made of:**
@@ -29,8 +29,18 @@ These are the public surface: changed only as [versioning](#versioning) and
   document's readers (Python and browser) refuse a version they do not know rather than guess.
   `bank.bin` carries its format version in its eighth byte, under the same rule.
 - **The label manifest format,** `data/manifest.schema.json`.
-- **The browser runtime's exports from `browser/src/index.ts`:** `loadRelease`, `createSession`,
-  `analyzeFrame`, `hoverAt` and the types they use.
+- **The browser runtime's exports:**
+  - From `browser/src/index.ts`: `loadRelease`, `createSession`, `analyzeFrame`, `recognizeImage`,
+    `hoverAt`, `toFrameEvidence` (`FrameEvidenceV1`) and the types they use.
+  - From `@tabletopcv/core` (`browser/src/core-entry.ts`) and `@tabletopcv/core/wasm`: the lean
+    standalone core (`loadRelease`, `loadSpatial`, `analyzeFrame`, `recognizeImage`, `Pipeline`,
+    `hoverAt`, `toFrameEvidence`, `EmbeddingRecognizer`, `CardAppearanceScanner`, `scanVideo`,
+    `TileMadGate`, `CropDiffCache`, `configureOrt`, `parseRelease`, Pack v1 validators
+    `validatePackManifest` / `validatePackCatalog` / `validatePackBankBytes` /
+    `validatePackSpatialBytes` / `selectPackBank` / `packOrigins` / `matchStreamTitle` /
+    `fetchVerifiedPackBytes`, and their types). Experimental primitives live
+    under `@tabletopcv/core/experimental` and unstable low-level helpers under
+    `@tabletopcv/core/internal`.
 - **The released models of a given release id.** A model release (for example `201478a00d6ef6ba`)
   never changes once published: new weights get a new release id, checked by `verify-release`.
 
@@ -70,7 +80,8 @@ a minor release** (0.X.0), not only at 1.0. The changelog names each change.
   is the guide. They are not covered by the stability promise until this page names them otherwise.
 - **The remote-release module:** the exports of `browser/src/remote/`, built to
   `dist/remote-release.js` (not part of `browser/src/index.ts`), and the settings contract it
-  implements, [remote-releases.md](remote-releases.md).
+  implements, [remote-releases.md](remote-releases.md) (including optional `releases[]` version-
+  and `requiresWebGpu`-targeted pointers).
 - **The Node tools** `dist/node/verify-release.mjs`, `dist/node/package-zip.mjs`,
   `dist/node/store-upload.mjs` and `dist/node/release-decide.mjs`: their arguments, their output and their exit codes; and the
   store-upload files (`store/store.config.json`, `store/permissions.json`,
@@ -80,6 +91,30 @@ a minor release** (0.X.0), not only at 1.0. The changelog names each change.
   ([cdn.md](cdn.md)).
 - **`cardvision refresh`**, its steps and flags, and the rule schema `refresh-rule/1`
   ([refresh-rule-template.md](refresh-rule-template.md)).
+- **`cardvision build-spatial`**, the binary spatial-patch index (`spatial.bin`, magic `CVSPAT\0\x01`
+  and multi-scale `CVSPAT\0\x02` with ViT `patch_tokens` and optional visibility masks),
+  `LazyRangeSpatialIndex`, `loadSpatial`, `remote/spatial.ts`, `ProductConfig.capabilities.{spatialStage,focusOnly}`,
+  `SPATIAL_OPTIONS`, `FOCUS_ONLY_OPTIONS`, and the browser `SpatialStage` / `parseSpatialIndex` / `Pipeline.setSpatial` API.
+- **`tabletopcv pack`** (`build` and `verify`), and the portable Game Pack v1 manifest schema
+  (`tabletopcv-pack.json`, [pack-spec.md](pack-spec.md)).
+- **`tabletopcv serve`** (zero-extra-dependency local HTTP and OpenAPI 3.1 inference server,
+  [serve.md](serve.md)).
+- **4-corner quad detector contract (`13 + C` rows under `arm: "yolox"`):** optional `cls_hand`,
+  `nms.polygon: true`, pure-NumPy/TS Polygon NMS and projective homography rectification
+  (`cardvision/detect/quad.py`, `browser/src/detector/quad.ts`), `dinov2_224` preprocessing,
+  weight-only `int8w` ONNX conversion (`convert-release --weights int8w`), and canonical artwork
+  deduplication (`build-bank --dedupe-canonical`).
+- **Layer-2 persistent tabletop `BoardGraph`:** opt-in `cardvision/infer/board_graph.py`,
+  `@tabletopcv/core/experimental` `BoardGraph` (`DETECTOR_HAND_CLASS`, `ZonePrior`,
+  `setDecklistPrior`, `setZonePriors`, `consolidateBidirectional`, `solveGatedAssignment`), and
+  `cardvision infer --board-graph` / `--bidirectional` / `--board-decklist` /
+  `--board-zone-priors` / `--inspect-out`.
+- **`@tabletopcv/core/experimental` and `@tabletopcv/core/internal`:** experimental Layer-2 /
+  Spatial / Quad primitives (`@tabletopcv/core/experimental`) and unstable low-level codecs and
+  preprocessing helpers (`@tabletopcv/core/internal`).
+- **Optional `release.json` `calibration` block and `detector.decode.handThreshold`:** calibrated
+  operating-point metadata (`tau`, `delta`, `minRawScore`, `handThreshold`) carried alongside
+  existing releases without altering legacy release IDs.
 
 A product vendors the session modules, the remote-release module and the Node tools with the
 runtime ([extension.md](extension.md#the-maintenance-kit)), so a version it has vendored keeps

@@ -65,6 +65,7 @@ from typing import Any
 
 import cardvision
 from cardvision.core.catalog import (
+    EXTERNAL_ID_KEY_PATTERN,
     FACET_KEY_PATTERN,
     IDENTITY_NAME,
     IDENTITY_PRINTING,
@@ -75,6 +76,7 @@ from cardvision.core.catalog import (
     parse_catalog,
 )
 from cardvision.core.files import write_text_atomic
+from cardvision.core.body import read_body
 from cardvision.core.tls import CERTIFICATE_HELP, CertificatesMissing, is_certificate_failure, tls_context
 
 # The catalog fields a column can fill, and the headers that fill them by themselves (compared
@@ -86,7 +88,7 @@ AUTO_HEADERS = {
     "id": ("id", "card id", "card no", "card no.", "card #", "card number", "number", "collector number",
            "collector no", "code", "card code", "set code", "serial"),
     "name": ("name", "card name", "title", "card title"),
-    "kind": ("kind", "type", "card type", "category"),
+    "kind": ("kind", "type", "card type", "type line", "category"),
     "printing_of": ("printing of", "printingof", "reprint of", "reprint", "alternate of"),
     "image": ("image", "art", "image url", "image file", "picture", "image link", "art url", "img",
               "image path"),
@@ -107,6 +109,46 @@ _NUMBER = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 _INTEGER = re.compile(r"^[+-]?\d+$")
 _LEADING_ZERO = re.compile(r"^[+-]?0\d")  # "008" is a code, not the number 8
 _FACET_KEY = re.compile(FACET_KEY_PATTERN)
+_EXTERNAL_ID_KEY = re.compile(EXTERNAL_ID_KEY_PATTERN)
+_EXTERNAL_ID_PREFIX = re.compile(r"^external[\s_-]*id[\s_-]+(.+)$", re.IGNORECASE)
+
+# Known external database ID column headers (normalized with ``_norm``) -> canonical camelCase key.
+EXTERNAL_ID_HEADERS: dict[str, str] = {
+    "scryfall id": "scryfallId",
+    "scryfallid": "scryfallId",
+    "oracle id": "oracleId",
+    "oracleid": "oracleId",
+    "tcgplayer id": "tcgplayerId",
+    "tcgplayerid": "tcgplayerId",
+    "tcgplayer etched id": "tcgplayerEtchedId",
+    "tcgplayeretchedid": "tcgplayerEtchedId",
+    "ygoprodeck id": "ygoprodeckId",
+    "ygoprodeckid": "ygoprodeckId",
+    "decklog id": "decklogId",
+    "decklogid": "decklogId",
+    "cardmarket id": "cardmarketId",
+    "cardmarketid": "cardmarketId",
+    "mtgo id": "mtgoId",
+    "mtgoid": "mtgoId",
+    "arena id": "arenaId",
+    "arenaid": "arenaId",
+    "pokemontcg id": "pokemontcgId",
+    "pokemon tcg id": "pokemontcgId",
+    "pokemontcgid": "pokemontcgId",
+    "tcgdex id": "tcgdexId",
+    "tcgdexid": "tcgdexId",
+    "tcgdex path": "tcgdexPath",
+    "tcgdexpath": "tcgdexPath",
+    "lorcast id": "lorcastId",
+    "lorcastid": "lorcastId",
+    "limitless id": "limitlessId",
+    "limitlessid": "limitlessId",
+}
+
+_TCGDEX_IMAGE_RE = re.compile(
+    r"^https://assets\.tcgdex\.net/[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,5})$"
+)
+_TCGDEX_QUALITY_TAIL_RE = re.compile(r"/(?:high|low)\.(?:webp|png|jpg)$")
 
 
 class CatalogImportError(ValueError):
@@ -170,6 +212,7 @@ class ImportReport:
     written: str | None = None
     columns: dict[str, str] = field(default_factory=dict)
     also_matched: dict[str, list[str]] = field(default_factory=dict)
+    external_ids: dict[str, str] = field(default_factory=dict)
     facets: list[dict[str, Any]] = field(default_factory=list)
     extra: list[str] = field(default_factory=list)
     extra_by_default: bool = True
@@ -191,7 +234,7 @@ class ImportReport:
         return {
             "source": self.source, "format": self.format, "rows": self.rows, "blankRows": self.blank_rows,
             "cards": self.cards, "written": self.written, "columns": self.columns, "alsoMatched": self.also_matched,
-            "facets": self.facets,
+            "externalIds": self.external_ids, "facets": self.facets,
             "extra": self.extra, "extraByDefault": self.extra_by_default, "leftOut": self.left_out,
             "errors": self.errors, "sameName": self.same_name, "sharedImages": self.shared_images,
             "withoutArt": self.without_art, "idShapes": self.id_shapes, "identity": self.identity,
@@ -210,6 +253,10 @@ class ImportReport:
         for name, others in self.also_matched.items():
             out.append(f'{name} column: "{self.columns[name]}" (also matched: '
                        + ", ".join(f'"{other}"' for other in others) + f"; --map {name}=HEADER to choose)")
+        if self.external_ids:
+            out.append("externalIds: " + ", ".join(
+                f"{key} <- {header!r}" for key, header in self.external_ids.items()
+            ))
         for facet in self.facets:
             split = f", split on {facet['split']!r}" if facet.get("split") else ""
             why = f"; text, since {facet['why']}" if facet.get("why") else ""
@@ -317,9 +364,21 @@ def read_rows(path: str | Path, input_format: str | None = None,
             doc = json.loads(text)
         except json.JSONDecodeError as error:
             raise CatalogImportError(f"{path.name}: not valid JSON: {error}") from None
-        rows = doc.get("cards") if isinstance(doc, dict) else doc
+        if isinstance(doc, dict):
+            if "cards" in doc:
+                rows = doc["cards"]
+            elif "data" in doc:
+                rows = doc["data"]
+            elif "results" in doc:
+                rows = doc["results"]
+            else:
+                rows = None
+        else:
+            rows = doc
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise CatalogImportError(f'{path.name}: expected a list of objects, or an object whose "cards" is one')
+            raise CatalogImportError(
+                f'{path.name}: expected a list of objects, or an object whose "cards", "data" or "results" is one'
+            )
         headers: list[str] = []
         for row in rows:
             headers += [key for key in row if key not in headers]
@@ -412,6 +471,116 @@ def _facet_key(header: str) -> str | None:
     return key if _FACET_KEY.fullmatch(key) and key != "kind" else None
 
 
+def _external_id_key(header: str) -> str | None:
+    """Canonical ``externalIds`` key for a header, or ``None`` if it is not an external ID column."""
+    norm = _norm(header)
+    known = EXTERNAL_ID_HEADERS.get(norm)
+    if known is not None:
+        return known
+    match = _EXTERNAL_ID_PREFIX.match(header.strip())
+    if not match:
+        return None
+    suffix = match.group(1).strip()
+    if not suffix:
+        return None
+    if _EXTERNAL_ID_KEY.fullmatch(suffix) and not re.search(r"[\s_-]", suffix):
+        return suffix
+    words = re.findall(r"[A-Za-z0-9]+", suffix)
+    if not words:
+        return None
+    parts = [word.lower() if word.isupper() else word for word in words]
+    key = parts[0][:1].lower() + parts[0][1:] + "".join(part[:1].upper() + part[1:] for part in parts[1:])
+    return key if _EXTERNAL_ID_KEY.fullmatch(key) else None
+
+
+def _is_lorcast_row(row: Mapping[str, Any]) -> bool:
+    raw_id = row.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip().startswith("crd_"):
+        return False
+    uris = row.get("image_uris")
+    if not isinstance(uris, Mapping):
+        return False
+    digital = uris.get("digital")
+    return isinstance(digital, Mapping) and isinstance(digital.get("normal"), str) and bool(digital["normal"].strip())
+
+
+def _extract_tcgdex_path(row: Mapping[str, Any]) -> str | None:
+    raw_img = row.get("image")
+    if not isinstance(raw_img, str):
+        return None
+    img = raw_img.strip()
+    if not img:
+        return None
+    match = _TCGDEX_IMAGE_RE.match(img)
+    if match is None:
+        return None
+    rel = _TCGDEX_QUALITY_TAIL_RE.sub("", match.group(1))
+    if not rel:
+        return None
+    parts = rel.split("/")
+    if len(parts) > 6 or any(part in ("", ".", "..") for part in parts):
+        return None
+    return rel
+
+
+def _is_scryfall_row(row: Mapping[str, Any]) -> bool:
+    if row.get("object") == "card":
+        return True
+    if isinstance(row.get("image_uris"), Mapping) and bool(row["image_uris"]):
+        return True
+    return any(not _empty(row.get(k)) for k in ("scryfall_uri", "oracle_id"))
+
+
+def _is_ygoprodeck_row(row: Mapping[str, Any]) -> bool:
+    card_images = row.get("card_images")
+    if isinstance(card_images, list) and len(card_images) > 0:
+        return True
+    return any(not _empty(row.get(k)) for k in ("ygoprodeck_url", "frameType"))
+
+
+def _upstream_id_value(row: Mapping[str, Any], columns: Mapping[str, str], fields: Mapping[str, str | None]) -> str | None:
+    """Return the upstream ``id`` value when mapped from ``id`` or present as a raw ``id`` key."""
+    if _norm(columns["id"]) == "id":
+        return fields.get("id")
+    raw_id = row.get("id")
+    if _empty(raw_id):
+        return None
+    try:
+        return _text(raw_id, "id")
+    except ValueError:
+        return None
+
+
+def _extract_nested_image(row: Mapping[str, Any]) -> str | None:
+    """Extract an image URL from Scryfall/Lorcast (``image_uris`` / ``card_faces``) or YGOProDeck (``card_images``)."""
+    uris = row.get("image_uris")
+    if not isinstance(uris, Mapping):
+        faces = row.get("card_faces")
+        if isinstance(faces, list) and faces and isinstance(faces[0], Mapping):
+            uris = faces[0].get("image_uris")
+    if isinstance(uris, Mapping):
+        digital = uris.get("digital")
+        if isinstance(digital, Mapping):
+            for key in ("normal", "large", "small"):
+                val = digital.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        for key in ("normal", "large", "png", "border_crop", "small"):
+            val = uris.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    card_images = row.get("card_images")
+    if isinstance(card_images, list):
+        for item in card_images:
+            if not isinstance(item, Mapping):
+                continue
+            for key in ("image_url", "image_url_cropped", "image_url_small"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return None
+
+
 def _shape(card_id: str) -> str:
     return re.sub(r"[0-9]", "9", re.sub(r"[a-z]", "a", re.sub(r"[A-Z]", "A", card_id)))
 
@@ -495,7 +664,7 @@ class _Downloader:
                 expected = int(length) if length is not None and length.strip().isdigit() else None
                 if expected is not None and expected > limit:
                     raise _Failure(f"larger than {limit} bytes ({expected})")
-                data = response.read(limit + 1)  # the cap holds while reading, with or without a length
+                data = read_body(response, limit)  # the cap holds while reading, with or without a length
         except urllib.error.HTTPError as error:
             raise _Failure(f"HTTP {error.code}", again=error.code >= 500 or error.code == 429) from None
         except http.client.IncompleteRead as error:
@@ -584,6 +753,7 @@ class _Row:
     printing_of: str | None
     image: str | None
     facets: dict[str, list[Any]]
+    external_ids: dict[str, str]
     extra: dict[str, Any]
 
 
@@ -656,6 +826,24 @@ def import_catalog(source: str | Path, out: str | Path, options: ImportOptions, 
         keys[key] = column
         facet_columns.append(column)
     taken |= set(facet_columns)
+    explicit_extra: set[str] = set()
+    if options.extra is not None:
+        for wanted in options.extra:
+            explicit_extra.add(_column(headers, wanted, "--extra"))
+    external_id_columns: list[tuple[str, str]] = []
+    external_ids_object_column: str | None = None
+    for header in headers:
+        if header in taken or header in explicit_extra:
+            continue
+        if _norm(header) in ("externalids", "external ids"):
+            external_ids_object_column = header
+            taken.add(header)
+            continue
+        ext_key = _external_id_key(header)
+        if ext_key is not None:
+            external_id_columns.append((header, ext_key))
+            report.external_ids.setdefault(ext_key, header)
+            taken.add(header)
     if options.extra is None:
         extra_columns = [header for header in headers if header not in taken]
         report.extra_by_default = True
@@ -686,7 +874,19 @@ def import_catalog(source: str | Path, out: str | Path, options: ImportOptions, 
         for name, column in columns.items():
             value = row.get(column)
             try:
-                fields[name] = None if _empty(value) else _text(value, f"row {number}: {column!r}")
+                if name == "kind" and isinstance(value, list):
+                    if not value:
+                        raise ValueError(f"row {number}: {column!r} must be a non-empty list of strings, not []")
+                    cleaned: list[str] = []
+                    for item in value:
+                        if not isinstance(item, str) or not item.strip():
+                            raise ValueError(
+                                f"row {number}: {column!r} list entries must be non-empty strings, not {json.dumps(item)}"
+                            )
+                        cleaned.append(item.strip())
+                    fields[name] = " / ".join(cleaned)
+                else:
+                    fields[name] = None if _empty(value) else _text(value, f"row {number}: {column!r}")
             except ValueError as error:
                 report.errors.append(str(error))
                 bad = True
@@ -694,6 +894,56 @@ def import_catalog(source: str | Path, out: str | Path, options: ImportOptions, 
             if not bad and not fields.get(name):
                 report.errors.append(f"row {number}: no {name} (column {columns[name]!r} is empty)")
                 bad = True
+        if "image" not in columns and not fields.get("image"):
+            nested_image = _extract_nested_image(row)
+            if nested_image is not None:
+                fields["image"] = nested_image
+        external_ids: dict[str, str] = {}
+        if external_ids_object_column is not None:
+            raw_ext = row.get(external_ids_object_column)
+            if not _empty(raw_ext):
+                if not isinstance(raw_ext, Mapping):
+                    report.errors.append(f"row {number}: {external_ids_object_column!r} must be an object")
+                    bad = True
+                else:
+                    for ext_k, ext_v in raw_ext.items():
+                        if _empty(ext_v):
+                            continue
+                        try:
+                            external_ids[str(ext_k)] = _text(ext_v, f"row {number}: externalIds.{ext_k}")
+                        except ValueError as error:
+                            report.errors.append(str(error))
+                            bad = True
+        for col_header, ext_key in external_id_columns:
+            val = row.get(col_header)
+            if _empty(val):
+                continue
+            try:
+                external_ids.setdefault(ext_key, _text(val, f"row {number}: {col_header!r}"))
+            except ValueError as error:
+                report.errors.append(str(error))
+                bad = True
+        if not bad and fields.get("id"):
+            upstream_id = _upstream_id_value(row, columns, fields)
+            id_header = columns["id"] if _norm(columns["id"]) == "id" else "id"
+            tcgdex_path = _extract_tcgdex_path(row)
+            if _is_lorcast_row(row):
+                if upstream_id is not None:
+                    external_ids.setdefault("lorcastId", upstream_id)
+                    report.external_ids.setdefault("lorcastId", id_header)
+            elif tcgdex_path is not None:
+                external_ids.setdefault("tcgdexPath", tcgdex_path)
+                report.external_ids.setdefault("tcgdexPath", "image")
+                if upstream_id is not None:
+                    external_ids.setdefault("tcgdexId", upstream_id)
+                    report.external_ids.setdefault("tcgdexId", id_header)
+            elif upstream_id is not None:
+                if _is_scryfall_row(row):
+                    external_ids.setdefault("scryfallId", upstream_id)
+                    report.external_ids.setdefault("scryfallId", id_header)
+                elif _is_ygoprodeck_row(row):
+                    external_ids.setdefault("ygoprodeckId", upstream_id)
+                    report.external_ids.setdefault("ygoprodeckId", id_header)
         facets: dict[str, list[Any]] = {}
         for column in facet_columns:
             values = [] if _empty(row.get(column)) else _values(row.get(column), splits.get(column))
@@ -715,7 +965,7 @@ def import_catalog(source: str | Path, out: str | Path, options: ImportOptions, 
                 extra[column] = value.strip() if isinstance(value, str) else value
         if not bad:
             parsed.append(_Row(number, fields["id"], fields["name"], fields.get("kind"),  # type: ignore[arg-type]
-                               fields.get("printing_of"), fields.get("image"), facets, extra))
+                               fields.get("printing_of"), fields.get("image"), facets, external_ids, extra))
 
     # -- ids, names and printings
     first: dict[str, int] = {}
@@ -811,6 +1061,8 @@ def import_catalog(source: str | Path, out: str | Path, options: ImportOptions, 
                                 "art": arts.get(row.id)}
         if row.facets:
             card["facets"] = {key: values[0] if len(values) == 1 else values for key, values in row.facets.items()}
+        if row.external_ids:
+            card["externalIds"] = row.external_ids
         if row.extra:
             card["extra"] = row.extra
         cards.append(card)

@@ -2,7 +2,7 @@
 // Vendor the built runtime into a product's folder, all from this checkout's HEAD:
 //
 //   npm run build && npm run vendor -- --into ../my-product/vendor/cardvision-browser
-//       [--commit SHA] [--no-opencv] [--no-ort-wasm] [--runtime all|wasm] [--node-tools] [--host] [--harness] [--unmanaged RULE]... [--adopt]
+//       [--commit SHA] [--no-opencv] [--no-ort-wasm] [--runtime all|jspi|wasm] [--also-wasm] [--node-tools] [--host] [--harness] [--unmanaged RULE]... [--adopt]
 //
 // --commit must name HEAD (or be left out): the build in dist/ is of HEAD, and the tool refuses a
 // dist/ whose build-info.json names another commit or a tree with changes. --into is relative to the
@@ -18,18 +18,20 @@ import { RUNTIMES } from "./ort-entry.mjs";
 import { DEFAULT_UNMANAGED, vendorInto } from "./vendor-lib.mjs";
 
 const USAGE =
-  "Usage: npm run vendor -- --into FOLDER [--commit SHA] [--no-opencv] [--no-ort-wasm] [--runtime all|wasm] [--node-tools] [--host] [--harness] [--unmanaged RULE]... [--adopt]\n" +
+  "Usage: npm run vendor -- --into FOLDER [--commit SHA] [--no-opencv] [--no-ort-wasm] [--runtime all|jspi|wasm] [--also-wasm] [--node-tools] [--host] [--core] [--harness] [--unmanaged RULE]... [--adopt]\n" +
   "  --into FOLDER     the product's vendor folder, relative to where you ran npm; replaced whole or not at all\n" +
   "  --commit SHA      the toolkit commit; must be HEAD of this checkout (default)\n" +
   "  --no-opencv       leave OpenCV.js out (no geometric stage)\n" +
   "  --no-ort-wasm     leave ONNX Runtime's WebAssembly files out; the manifest still names the version and files to ship\n" +
-  "  --runtime wasm    take cardvision.js and worker.js as built on ONNX Runtime's WebAssembly-only entry (dist/wasm/):\n" +
-  "                    models on WebAssembly only, and an ONNX Runtime file about half the size, for a host with a\n" +
-  "                    per-file limit;\n" +
-  "                    all (the default) is WebGPU, then WebAssembly\n" +
+  "  --runtime NAME    which ONNX Runtime build to vendor:\n" +
+  "                    all  (default) JSEP WebGPU + CPU WebAssembly (dist/)\n" +
+  "                    jspi native W3C JSPI WebGPU + CPU WebAssembly without Asyncify (dist/jspi/, ~15 MiB; Chrome 137+)\n" +
+  "                    wasm WebAssembly only (dist/wasm/, ~13 MiB; for per-file limits or browsers without JSPI)\n" +
+  "  --also-wasm       also vendor the companion WebAssembly-only worker under wasm/ (for dual Chrome + Firefox extensions)\n" +
   "  --node-tools      add node/verify-release.mjs, node/package-zip.mjs, node/store-upload.mjs, node/realm-check.mjs,\n" +
   "                    node/release-decide.mjs\n" +
   "  --host            add the shared hover host (experimental): host-content.js, host-compute.js, host-settings.js and their declarations\n" +
+  "  --core            add the standalone game-agnostic vision core (@tabletopcv/core): core.js and core.d.ts\n" +
   "  --harness         add the browser test harness (browser/harness/*.mjs and *.d.mts) under harness/\n" +
   "  --unmanaged RULE  what the product owns in FOLDER: a folder (\"notes/\") or one exact file name (\"README.md\"); repeatable\n" +
   "  --adopt           replace a non-empty folder that has no cardvision-vendor.json (a hand-vendored runtime, VENDOR.json)\n" +
@@ -44,8 +46,10 @@ try {
       "no-opencv": { type: "boolean", default: false },
       "no-ort-wasm": { type: "boolean", default: false },
       runtime: { type: "string", default: "all" },
+      "also-wasm": { type: "boolean", default: false },
       "node-tools": { type: "boolean", default: false },
       host: { type: "boolean", default: false },
+      core: { type: "boolean", default: false },
       harness: { type: "boolean", default: false },
       unmanaged: { type: "string", multiple: true },
       adopt: { type: "boolean", default: false },
@@ -94,8 +98,10 @@ try {
     opencv: !values["no-opencv"],
     ortWasm: !values["no-ort-wasm"],
     runtime: values.runtime,
+    alsoWasm: values["also-wasm"],
     nodeTools: values["node-tools"],
     host: values.host,
+    core: values.core,
     harness: values.harness,
     unmanaged: values.unmanaged?.length ? values.unmanaged : DEFAULT_UNMANAGED,
     adopt: values.adopt,

@@ -395,20 +395,22 @@ def test_the_pages_steps_write_the_toy_game_and_build_the_site_with_the_game_pic
     site = BROWSER / "dist" / "pages"
     page = (site / "index.html").read_text(encoding="utf-8")
     assert '<meta name="cardvision-games" content="' in page and 'name="cardvision-release"' not in page
-    assert "https://huggingface.co/JuicyKaraageNo1/kenbunshoku-onepiece/resolve/5526f531863381745780f4377f1cae767077ca77/" in page
+    assert "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/12628bdd2afaabbb43f75ffc53c80ad9a2af3928/" in page
     assert not (site / "score.html").exists()
     assert (site / "games" / "toy" / "release" / "release.json").is_file() and (site / "games" / "toy" / "table.png").is_file()
     assert len(list((site / "games" / "toy" / "images").glob("*.png"))) == 20
-    assert "game toy: Toy game (practice)" in done.stdout and "game one-piece: One Piece Card Game (Kenbunshoku models)" in done.stdout
+    assert "game toy: Toy game (practice)" in done.stdout and "game one-piece: Kenbunshoku (One Piece Card Game)" in done.stdout
     assert "game local: Your game (files on this computer), its model from a folder the visitor chooses" in done.stdout
 
 
 # ----------------------------------------------------------------------------- quickstart.yml
+QUICKSTART_SCOPE = "Decide whether this change affects the beginner path"
 QUICKSTART_LINUX = "Run the beginner path as the documents write it"
 QUICKSTART_WSL = ("Let the user run sudo, as the user Ubuntu asks for on its first start can",
                   "Check that Ubuntu can resolve the servers the beginner path downloads from",
                   "Prepare Ubuntu with the quickstart's blocks for Windows", "Clone the repository into the Linux home",
                   "Run the beginner path as the documents write it, and open the demo from Windows")
+QUICKSTART_GATE = "Every selected check passed"
 SETUP_WSL = "Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4"
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 SETUP_NODE = "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0"
@@ -434,18 +436,18 @@ def test_the_quickstart_workflow_runs_the_documents_beginner_path_on_linux_and_i
     under WSL 2 on Windows after preparing Ubuntu with the quickstart's own blocks."""
     text = (WORKFLOWS / "quickstart.yml").read_text(encoding="utf-8")
     steps = steps_of("quickstart.yml")
-    assert list(steps) == [QUICKSTART_LINUX, *QUICKSTART_WSL]
+    assert list(steps) == [QUICKSTART_SCOPE, QUICKSTART_LINUX, *QUICKSTART_WSL, QUICKSTART_GATE]
     assert steps[QUICKSTART_LINUX]["run"] == "python3 tests/beginner_path.py\n"
     prepare = steps[QUICKSTART_WSL[2]]["run"]
     assert "--print windows-packages" in prepare and "--print windows-node" in prepare
     # The repository is cloned into the Linux home, not used from the Windows drive.
     clone = steps[QUICKSTART_WSL[3]]["run"]
-    assert 'git init --quiet "$HOME/riftsight-vision"' in clone and "git checkout --quiet --detach FETCH_HEAD" in clone
+    assert 'git init --quiet "$HOME/tabletopcv"' in clone and "git checkout --quiet --detach FETCH_HEAD" in clone
     run = steps[QUICKSTART_WSL[4]]["run"]
-    assert run.startswith('cd "$HOME/riftsight-vision"\n') and "python3 tests/beginner_path.py --while-serving '" in run
+    assert run.startswith('cd "$HOME/tabletopcv"\n') and "python3 tests/beginner_path.py --while-serving '" in run
     assert '"${DEMO_URL/127.0.0.1/localhost}"' in run and "/mnt/c/Windows/System32/curl.exe" in run
-    # A push to main, a pull request, a run by hand; no secret and no variable.
-    assert "on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n\n" in text
+    # A push to main, a pull request, a weekly schedule, a run by hand; no secret and no variable.
+    assert "on:\n  push:\n    branches: [main]\n  pull_request:\n  schedule:\n" in text and "  workflow_dispatch:\n" in text
     assert "secrets." not in text and "vars." not in text
     assert "permissions:\n  contents: read\n" in text and text.count("permissions:") == 1
     # The system's python3 must be a supported one (3.11 to 3.14): Ubuntu 24.04's, not the newest.
@@ -453,16 +455,18 @@ def test_the_quickstart_workflow_runs_the_documents_beginner_path_on_linux_and_i
     assert "          distribution: Ubuntu-24.04\n          wsl-version: 2\n" in text
     assert "    defaults:\n      run:\n        shell: wsl-bash {0}\n" in text
     used = [line.strip() for line in text.splitlines() if "uses: " in line]
-    assert used == [f"- uses: {CHECKOUT}", f"- uses: {SETUP_NODE}", f"- uses: {CHECKOUT}", f"- uses: {SETUP_WSL} # v7.2.0"]
+    assert used == [f"- uses: {CHECKOUT}", f"- uses: {CHECKOUT}", f"- uses: {SETUP_NODE}",
+                    f"- uses: {CHECKOUT}", f"- uses: {SETUP_WSL} # v7.2.0"]
 
 
 def test_the_wsl_job_has_no_second_try_and_fails_fast():
     """A step that needs a second try hides a fault, and a hang must not hold the check for an
     hour: WSL is set up once, with a limit of 5 minutes, and the job stops after 15."""
     text = (WORKFLOWS / "quickstart.yml").read_text(encoding="utf-8")
-    job = text.split("\n  windows-wsl:\n", 1)[1]
+    job = text.split("\n  windows-wsl:\n", 1)[1].split("\n  gate:\n", 1)[0]
     assert "continue-on-error" not in text and "outcome" not in text and text.count(SETUP_WSL) == 1
-    assert job.startswith("    name: Beginner path on Windows, in Ubuntu under WSL 2\n    runs-on: windows-latest\n"
+    assert job.startswith("    name: Beginner path on Windows, in Ubuntu under WSL 2\n    needs: scope\n"
+                          "    if: needs.scope.outputs.run == 'true'\n    runs-on: windows-latest\n"
                           "    timeout-minutes: 15\n")
     assert f"      - uses: {SETUP_WSL} # v7.2.0\n        timeout-minutes: 5\n        with:\n" in job
 
@@ -516,7 +520,7 @@ def test_the_release_workflow_decides_before_it_creates_or_dispatches_and_holds_
     trigger = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
     assert "paths" not in trigger and "pull_request" not in trigger and "workflow_dispatch" not in trigger
     assert text.count("\njobs:\n  release:\n") == 1
-    assert "    if: github.repository == 'ryangswe/riftsight-vision'\n" in text
+    assert "    if: github.repository == 'ryangswe/tabletopcv'\n" in text
     assert "    concurrency: release\n" in text and "cancel-in-progress" not in text
     # Read-only at the top, contents and actions write on the job, nothing else anywhere.
     lines = text.splitlines()
@@ -538,22 +542,35 @@ def test_the_release_workflow_decides_before_it_creates_or_dispatches_and_holds_
     # The decision comes first; every create and dispatch follows it and runs only on its outputs.
     steps = steps_of("release.yml")
     names = list(steps)
-    assert names == ["Gather the facts", "Decide", "Create the release", "Start the upload, which waits for approval"]
+    assert names == [
+        "Gather the facts",
+        "Decide",
+        "Create the release",
+        "Start the PyPI upload, which waits for approval",
+        "Start the npm upload, which waits for approval",
+    ]
     assert steps["Decide"]["run"] == 'python3 tests/release_plan.py --notes "${RUNNER_TEMP}/notes.md"\n'
-    create, dispatch = steps["Create the release"], steps["Start the upload, which waits for approval"]
-    assert create["if"] == "steps.plan.outputs.create == 'true'" and dispatch["if"] == "steps.plan.outputs.dispatch == 'true'"
+    create = steps["Create the release"]
+    dispatch_pypi = steps["Start the PyPI upload, which waits for approval"]
+    dispatch_npm = steps["Start the npm upload, which waits for approval"]
+    assert create["if"] == "steps.plan.outputs.create == 'true'"
+    assert dispatch_pypi["if"] == "steps.plan.outputs.dispatch == 'true'"
+    assert dispatch_npm["if"] == "steps.plan.outputs.dispatch_npm == 'true'"
     assert "      - name: Decide\n        id: plan\n" in text
     for at, line in enumerate(lines):
         if "gh release create" in line or "gh workflow run" in line:
             assert at > text[:text.index("run: python3 tests/release_plan.py")].count("\n")
-    assert text.count("gh release create") == 2 and text.count("gh workflow run") == 1
+    assert text.count("gh release create") == 2 and text.count("gh workflow run") == 2
     assert 'gh release create "v${VERSION}" --title "v${VERSION}" --target "$GITHUB_SHA" --notes-file "${RUNNER_TEMP}/notes.md" --prerelease\n' in create["run"]
     assert 'gh release create "v${VERSION}" --title "v${VERSION}" --target "$GITHUB_SHA" --notes-file "${RUNNER_TEMP}/notes.md"\n' in create["run"]
-    assert dispatch["run"] == 'gh workflow run publish.yml --ref "v${VERSION}" -f target=pypi\n'
+    assert dispatch_pypi["run"] == 'gh workflow run publish.yml --ref "v${VERSION}" -f target=pypi\n'
+    assert dispatch_npm["run"] == 'gh workflow run publish-npm.yml --ref "v${VERSION}" -f target=npm\n'
     # The facts it hands the decision.
     facts = steps["Gather the facts"]["run"]
-    for expected in ("git ls-remote --tags origin 'refs/tags/v*'", "https://pypi.org/pypi/cardvision/${version}/json",
-                     'gh release view "v${version}"', "gh run list --workflow publish.yml --branch", "tomllib"):
+    for expected in ("git ls-remote --tags origin 'refs/tags/v*'", "https://pypi.org/pypi/tabletopcv/${version}/json",
+                     "https://registry.npmjs.org/@tabletopcv%2Fcore/${npm_version}",
+                     'gh release view "v${version}"', "gh run list --workflow publish.yml --branch",
+                     "gh run list --workflow publish-npm.yml --branch", "tomllib"):
         assert expected in facts
 
 
@@ -562,14 +579,20 @@ def test_publish_stays_a_dispatch_with_its_gate_and_names_the_workflow_that_star
     assert "    environment: pypi\n    permissions:\n      id-token: write\n" in text and "started by release.yml" in text
 
 
-def release_facts_tools(tmp_path, tools, *, curl_fails=False, runs_fail=False) -> dict[str, str]:
+def release_facts_tools(tmp_path, tools, *, curl_fails=False, runs_fail=False, npm_runs_fail=False) -> dict[str, str]:
     """``tools`` with stand-ins for git, curl and gh, as the "Gather the facts" step calls them."""
     fake = tmp_path / "fake"
     fake.mkdir()
+    gh_lines = ['[ "$1 $2" = "release view" ] && exit 1']
+    if runs_fail:
+        gh_lines.append('case "$*" in *publish.yml*) exit 1 ;; esac')
+    if npm_runs_fail:
+        gh_lines.append('case "$*" in *publish-npm.yml*) exit 1 ;; esac')
+    gh_lines.append("echo 0")
     scripts = {
         "git": 'echo "0000000000000000000000000000000000000000\trefs/tags/v0.1.0"\n',
         "curl": "exit 6\n" if curl_fails else "printf 404\n",
-        "gh": ('[ "$1 $2" = "release view" ] && exit 1\n' + ('exit 1\n' if runs_fail else "echo 0\n")),
+        "gh": "\n".join(gh_lines) + "\n",
     }
     for name, body in scripts.items():
         (fake / name).write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
@@ -585,17 +608,20 @@ def test_the_facts_step_records_an_unreachable_index_as_000(tmp_path, tools):
     done = run_step(steps_of("release.yml")["Gather the facts"]["run"], ROOT, environment)
     assert done.returncode == 0, done.stdout + done.stderr
     recorded = (tmp_path / "env").read_text(encoding="utf-8").splitlines()
-    assert "PYPI_STATUS=000" in recorded and "RELEASE_EXISTS=false" in recorded and "PUBLISH_RUNS=0" in recorded
-    # With a working curl the index's answer is recorded as it came.
+    assert "PYPI_STATUS=000" in recorded and "NPM_STATUS=000" in recorded
+    assert "RELEASE_EXISTS=false" in recorded and "PUBLISH_RUNS=0" in recorded and "NPM_PUBLISH_RUNS=0" in recorded
+    # With a working curl both registries' answers are recorded as they came.
     (tmp_path / "ok").mkdir()
     working = release_facts_tools(tmp_path / "ok", tools)
     done = run_step(steps_of("release.yml")["Gather the facts"]["run"], ROOT, working)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "PYPI_STATUS=404" in (tmp_path / "ok" / "env").read_text(encoding="utf-8").splitlines()
+    ok_recorded = (tmp_path / "ok" / "env").read_text(encoding="utf-8").splitlines()
+    assert "PYPI_STATUS=404" in ok_recorded and "NPM_STATUS=404" in ok_recorded
 
 
-def test_the_facts_step_fails_when_the_publish_runs_cannot_be_listed(tmp_path, tools):
-    environment = release_facts_tools(tmp_path, tools, runs_fail=True)
+@pytest.mark.parametrize("fail_flag", [{"runs_fail": True}, {"npm_runs_fail": True}])
+def test_the_facts_step_fails_when_the_publish_runs_cannot_be_listed(tmp_path, tools, fail_flag):
+    environment = release_facts_tools(tmp_path, tools, **fail_flag)
     done = run_step(steps_of("release.yml")["Gather the facts"]["run"], ROOT, environment)
     assert done.returncode != 0 and not (tmp_path / "env").exists()
 
@@ -613,6 +639,29 @@ def test_publish_installs_the_uploaded_version_from_the_index_with_read_only_pow
     assert "for attempt in 1 2 3 4 5" in job and "sleep 60" in job
     assert "The upload of ${version} succeeded; only this check failed." in job and "GITHUB_STEP_SUMMARY" in job
     assert all(re.search(r"uses: \S+@[0-9a-f]{40} # v", line) for line in job.splitlines() if "uses: " in line)
+
+
+def test_publish_npm_runs_only_by_hand_uses_oidc_and_verifies_install():
+    """Publishing `@cardvision/core` to npm mirrors `publish.yml`: manual dispatch only, dry-run
+    by default, real publish only on a `v*` tag inside the protected `npm` environment via OIDC
+    trusted publishing (zero static secrets), and a read-only post-publish install check."""
+    text = (WORKFLOWS / "publish-npm.yml").read_text(encoding="utf-8")
+    trigger = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    assert trigger.startswith("  workflow_dispatch:\n") and "release" not in trigger
+    assert "push:" not in trigger and "pull_request" not in trigger and "schedule" not in trigger
+    assert "options: [dry-run, npm]\n        default: dry-run\n" in trigger
+    assert "secrets." not in text and "NODE_AUTH_TOKEN" not in text and "NPM_TOKEN" not in text
+    assert "    if: inputs.target == 'npm' && github.ref_type == 'tag'\n" in text
+    assert "    environment: npm\n    permissions:\n      id-token: write\n" in text
+    assert "started by\n# release.yml" in text or "started by release.yml" in text
+    assert "npm publish --access public --provenance" in text
+    installed = text.split("\n  installed:\n", 1)[1]
+    assert "    needs: [build, npm]\n" in installed
+    assert "    permissions:\n      contents: read\n" in installed
+    assert "--prefer-online --cache \"/tmp/fresh-npm-cache-${attempt}\"" in installed
+    assert 'import("@tabletopcv/core")' in installed and 'import("@tabletopcv/core/wasm")' in installed
+    for forbidden in ("id-token", "environment:", "secrets.", "contents: write"):
+        assert forbidden not in installed
 
 
 # ---------------------------------------------------------------------------------- browser.yml
@@ -675,7 +724,7 @@ def test_the_canary_workflow_is_read_only_and_names_no_product():
     checkouts = text.count("actions/checkout@")
     assert checkouts == 3 and text.count("persist-credentials: false") == checkouts
     assert "vars.CANARY_TARGETS" in text
-    assert not re.search(r"kenbunshoku|duelsight|riftsight-vision", text, re.I)
+    assert not re.search(r"kenbunshoku|duelsight|riftsight-vision|tabletopcv", text, re.I)
 
 
 def test_the_canary_workflow_builds_the_toolkit_then_the_product_then_vendors_and_checks():
@@ -1116,7 +1165,95 @@ def test_every_workflow_installs_the_same_pinned_ffmpeg_within_a_time_limit():
     assert len(scripts) == 1
     script = scripts.pop()
     assert "sha256sum --check --strict" in script and "--max-time 120" in script and "--retry 3" in script
+    # A binary that cannot run must fail the step: the version line is read through a pipe.
+    assert script.startswith("set -euo pipefail\n") or "\nset -euo pipefail\n" in script
     for name in names:
         text = (WORKFLOWS / name).read_text(encoding="utf-8")
         assert "apt-get" not in text, name
         assert re.search(r"- name: Install ffmpeg\n(?:        if: .*\n)?        timeout-minutes: 5\n", text), name
+
+
+def test_every_pull_request_workflow_cancels_superseded_runs():
+    """Pushing a newer commit to a pull request cancels in-progress runs of every PR workflow."""
+    for name in ("tests.yml", "browser.yml", "quickstart.yml", "manifests.yml", "dco.yml", "no-binaries.yml", "canary.yml"):
+        text = (WORKFLOWS / name).read_text(encoding="utf-8")
+        assert re.search(r"^concurrency:\n  group: ", text, re.M), name
+        assert re.search(r"  cancel-in-progress: (true|\$\{\{ github\.event_name == 'pull_request' \}\})\n", text), name
+
+
+def test_the_scope_scripts_route_pr_changes_accurately(tmp_path, tools):
+    """Run the real scope steps from tests.yml, browser.yml, quickstart.yml and manifests.yml
+    against synthetic pull-request commits in a temporary git repository."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    git(repo, "init", "--quiet")
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "base")
+    base = git(repo, "rev-parse", "HEAD")
+
+    def run_scope(workflow: str, step_name: str, changed: list[str], event: str = "pull_request") -> dict[str, str]:
+        git(repo, "checkout", "--quiet", "-B", "pr", base)
+        for rel in changed:
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("changed\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "--quiet", "-m", "change")
+        out = tmp_path / "out.txt"
+        out.unlink(missing_ok=True)
+        done = run_step(steps_of(workflow)[step_name]["run"], repo, {**tools, "EVENT": event, "GITHUB_OUTPUT": str(out)})
+        assert done.returncode == 0, done.stdout + done.stderr
+        return read_outputs(out)
+
+    tests_step = "Decide which Python checks this change needs"
+    # Docs-only PR skips full Python shards, lint and training.
+    assert run_scope("tests.yml", tests_step, ["docs/guide.md"]) == {
+        "lint": "false", "python": "false", "training": "false", "all_versions": "false",
+    }
+    # Non-training Python PR runs lint + Python 3.12 only (no PyTorch, no 3.11/3.13/3.14).
+    assert run_scope("tests.yml", tests_step, ["cardvision/try_game/run.py"]) == {
+        "lint": "true", "python": "true", "training": "false", "all_versions": "false",
+    }
+    # Augmentation/training PR runs lint + Python 3.12 + Training tests.
+    assert run_scope("tests.yml", tests_step, ["cardvision/augment/crop.py"]) == {
+        "lint": "true", "python": "true", "training": "true", "all_versions": "false",
+    }
+    # Lockfile / packaging PR runs all four Python versions + training.
+    assert run_scope("tests.yml", tests_step, ["requirements-lock.txt"]) == {
+        "lint": "false", "python": "true", "training": "true", "all_versions": "true",
+    }
+    # Push to main always runs everything.
+    assert run_scope("tests.yml", tests_step, ["docs/guide.md"], event="push") == {
+        "lint": "true", "python": "true", "training": "true", "all_versions": "true",
+    }
+
+    # Browser, quickstart and manifests scope checks.
+    browser_step = "Decide whether this change affects the browser runtime"
+    assert run_scope("browser.yml", browser_step, ["docs/guide.md"]) == {"run": "false"}
+    assert run_scope("browser.yml", browser_step, ["browser/src/pipeline.ts"]) == {"run": "true"}
+
+    qs_step = "Decide whether this change affects the beginner path"
+    assert run_scope("quickstart.yml", qs_step, ["cardvision/spatial/index.py"]) == {"run": "false"}
+    assert run_scope("quickstart.yml", qs_step, ["docs/quickstart.md"]) == {"run": "true"}
+
+    man_step = "Decide whether this change affects label manifests"
+    assert run_scope("manifests.yml", man_step, ["browser/src/index.ts"]) == {"run": "false"}
+    assert run_scope("manifests.yml", man_step, ["data/example.manifest.jsonl"]) == {"run": "true"}
+
+
+def test_the_gate_jobs_pass_on_skipped_and_fail_on_failure_or_cancelled(tmp_path, tools):
+    """Gate jobs accept skipped scoped jobs, but fail on any failure, cancellation or failed scope."""
+    script = steps_of("tests.yml")["Every selected check passed"]["run"]
+    ok = run_step(script, tmp_path, {**tools, "RESULTS": "scope=success lint=success repo-checks=skipped tests-3-12=success training=skipped"})
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    for bad in (
+        "scope=success lint=failure tests-3-12=success",
+        "scope=success lint=success tests-3-12=cancelled",
+        "scope=skipped lint=skipped tests-3-12=skipped",
+        "scope=failure lint=skipped tests-3-12=skipped",
+    ):
+        done = run_step(script, tmp_path, {**tools, "RESULTS": bad})
+        assert done.returncode != 0, bad

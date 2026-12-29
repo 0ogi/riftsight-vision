@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 import { NOTICES_NAME, noticesFor } from "./notices.mjs";
 
 /** The repository the hosted page links to. */
-export const REPOSITORY_URL = "https://github.com/ryangswe/riftsight-vision";
+export const REPOSITORY_URL = "https://github.com/ryangswe/tabletopcv";
 
 /** The name of the meta element that carries the release address. The page is in hosted mode
  *  when it has one, even an empty one (a build with no address). */
@@ -123,7 +123,7 @@ function replaceOnce(html, piece, by) {
 }
 
 export const VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1">\n';
-export const SCORE_LINK = '<a class="quiet" href="score.html">Scoring page</a>';
+export const SCORE_LINK = '<span class="page-links"><a class="quiet" href="inspect.html">Inspector</a><a class="quiet" href="score.html">Scoring page</a></span>';
 export const REPOSITORY_LINK = `<a class="quiet" href="${REPOSITORY_URL}">Source code and documentation</a>`;
 export const NOTICES_LINK = `<a class="quiet" href="${NOTICES_NAME}">Third-party notices</a>`;
 /** What the hosted page's header carries in place of the link to the scoring page. */
@@ -166,12 +166,17 @@ export const GAMES_META = "cardvision-games";
 /** Where the toy game's files are in the built site. */
 export const TOY_SITE = "games/toy/";
 
-/** The Hugging Face page of the One Piece release, linked from its credit line. */
-export const ONE_PIECE_PAGE = "https://huggingface.co/JuicyKaraageNo1/kenbunshoku-onepiece";
+/** The Hugging Face repository holding the shared universal v0.20.0 weights and names-only demo banks. */
+export const DEMO_V020_PAGE = "https://huggingface.co/ryangdev/tabletopcv-demo-v020";
 
-/** The commit of that repository the page loads (release f80d5b56cd907f03, B2.1): a later commit
- *  to the repository does not change what the published page loads. */
-export const ONE_PIECE_REVISION = "5526f531863381745780f4377f1cae767077ca77";
+/** Pinned commit of ryangdev/tabletopcv-demo-v020: later commits never change what a published build loads. */
+export const DEMO_V020_REVISION = "12628bdd2afaabbb43f75ffc53c80ad9a2af3928";
+
+/** Backwards-compatible aliases pointing at the upgraded v0.20.0 hosted One Piece release. */
+export const ONE_PIECE_PAGE = DEMO_V020_PAGE;
+export const ONE_PIECE_REVISION = DEMO_V020_REVISION;
+
+const DEMO_V020_BASE = `${DEMO_V020_PAGE}/resolve/${DEMO_V020_REVISION}`;
 
 /**
  * The games a build can offer, by the name `--games` gives them. `bundled` games are copied into
@@ -189,16 +194,47 @@ export const HOSTED_GAMES = {
     ],
     credit: null,
   },
+  riftbound: {
+    label: "RiftSight (Riftbound)",
+    shortLabel: "Riftbound",
+    models: "the Riftbound models",
+    bundled: false,
+    release: `${DEMO_V020_BASE}/riftbound-release.json`,
+    spatial: `${DEMO_V020_BASE}/riftbound-spatial.json`,
+    sampleLabel: "Sample Riftbound match frame",
+    notes: [
+      "Names only on uploaded files: no card art is downloaded for custom clips.",
+      "Unofficial fan project, not endorsed by Riot Games.",
+    ],
+    credit: { text: "Models: TabletopCV v0.20.0 universal + Riftbound names-only bank (Apache-2.0)", href: DEMO_V020_PAGE },
+  },
   "one-piece": {
-    label: "One Piece Card Game (Kenbunshoku models)",
+    label: "Kenbunshoku (One Piece Card Game)",
+    shortLabel: "One Piece",
     models: "the One Piece models",
     bundled: false,
-    release: `${ONE_PIECE_PAGE}/resolve/${ONE_PIECE_REVISION}/release.json`,
+    release: `${DEMO_V020_BASE}/onepiece-release.json`,
+    spatial: `${DEMO_V020_BASE}/onepiece-spatial.json`,
+    sampleLabel: "Sample One Piece match frame",
     notes: [
-      "Drop a screenshot or a video of your own game. Names only: no card image is shown or downloaded.",
+      "Names only on uploaded files: no card art is downloaded for custom clips.",
       "Unofficial fan project, not affiliated with Bandai.",
     ],
-    credit: { text: "Models: Kenbunshoku One Piece release B2.1 (Apache-2.0)", href: ONE_PIECE_PAGE },
+    credit: { text: "Models: TabletopCV v0.20.0 universal + One Piece names-only bank (Apache-2.0)", href: DEMO_V020_PAGE },
+  },
+  yugioh: {
+    label: "DuelSight (Yu-Gi-Oh!)",
+    shortLabel: "Yu-Gi-Oh!",
+    models: "the Yu-Gi-Oh! models",
+    bundled: false,
+    release: `${DEMO_V020_BASE}/yugioh-release.json`,
+    spatial: `${DEMO_V020_BASE}/yugioh-spatial.json`,
+    sampleLabel: "Sample Yu-Gi-Oh! match frame",
+    notes: [
+      "Names only on uploaded files: no card art is downloaded for custom clips.",
+      "Unofficial fan project, not affiliated with Konami.",
+    ],
+    credit: { text: "Models: TabletopCV v0.20.0 universal + Yu-Gi-Oh! names-only bank (Apache-2.0)", href: DEMO_V020_PAGE },
   },
   local: {
     label: "Your game (files on this computer)",
@@ -226,10 +262,15 @@ export function gameNames(text) {
 /**
  * The games as the page is given them (the GAMES_META element), in the picker's order. Each has
  * an id, the label of its choice, the address of its release (relative to the page for a
- * bundled one), the folder of its card images relative to the page (or null: names only), the
- * example files a button opens, the lines that say what it is, and a credit line with a link.
+ * bundled one), optional zero-OpenCV spatial stage URL, the folder of its card images relative
+ * to the page (or null: names only), the example files a button opens, optional per-card sample
+ * preview thumbnails, the lines that say what it is, and a credit line with a link.
  */
-export function pickerGames(names) {
+export function pickerGames(names, { sampleOnePiece = null, samples = null } = {}) {
+  const sampleMap = { ...(samples ?? {}) };
+  if (typeof sampleOnePiece === "string" && sampleOnePiece.trim() !== "" && !sampleMap["one-piece"]) {
+    sampleMap["one-piece"] = { path: sampleOnePiece.trim() };
+  }
   return names.map((id) => {
     const game = HOSTED_GAMES[id];
     if (game.bundled) {
@@ -243,7 +284,27 @@ export function pickerGames(names) {
       };
     }
     if (game.local) return { id, label: game.label, models: game.models, release: null, local: true, images: null, examples: [], notes: game.notes, credit: game.credit };
-    return { id, label: game.label, models: game.models, release: game.release, images: null, examples: [], notes: game.notes, credit: game.credit };
+    const sample = sampleMap[id];
+    const samplePath = typeof sample === "string" ? sample.trim() : typeof sample?.path === "string" ? sample.path.trim() : "";
+    const examples = samplePath !== ""
+      ? [{ label: sample?.label ?? game.sampleLabel ?? `Sample ${game.shortLabel ?? game.label} match frame`, path: samplePath, autoLoad: true }]
+      : [];
+    const sampleThumbs = sample && typeof sample === "object" && sample.thumbs && Object.keys(sample.thumbs).length > 0
+      ? sample.thumbs
+      : undefined;
+    return {
+      id,
+      label: game.label,
+      ...(game.shortLabel ? { shortLabel: game.shortLabel } : {}),
+      models: game.models,
+      release: game.release,
+      ...(game.spatial ? { spatial: game.spatial } : {}),
+      images: null,
+      examples,
+      ...(sampleThumbs ? { sampleThumbs } : {}),
+      notes: game.notes,
+      credit: game.credit,
+    };
   });
 }
 
@@ -251,12 +312,19 @@ export function pickerGames(names) {
  *  choice needs nothing: the page reads the folders chosen, and shows its card images from blob:
  *  URLs, which the policy allows for the file on show already. */
 export function gamesPolicy(games) {
-  const remote = games.filter((game) => typeof game.release === "string" && /^https?:/.test(game.release)).map((game) => {
-    const checked = releaseAddress(game.release);
-    if (!checked.release) throw new Error(`game ${game.id}: ${checked.problem}`);
-    return checked.release;
+  const remote = [];
+  for (const game of games) {
+    for (const url of [game.release, game.spatial]) {
+      if (typeof url === "string" && /^https?:/.test(url)) {
+        const checked = releaseAddress(url);
+        if (!checked.release) throw new Error(`game ${game.id}: ${checked.problem}`);
+        remote.push(checked.release);
+      }
+    }
+  }
+  return contentSecurityPolicy(remote, {
+    images: games.some((game) => game.images !== null || game.examples.length > 0 || (game.sampleThumbs && Object.keys(game.sampleThumbs).length > 0)),
   });
-  return contentSecurityPolicy(remote, { images: games.some((game) => game.images !== null) });
 }
 
 /** A plain file name, as a release pins its files and a catalog names its images: no folder. */
@@ -341,16 +409,36 @@ export const PAGES_DIST = join(root, "dist", "pages");
  * same inputs give the same bytes. Returns the release (or null), the games (or null) and the
  * files written.
  */
-export async function buildPages({ releaseUrl, games: gamesText, toy, out = PAGES_DIST }) {
+export async function buildPages({ releaseUrl, games: gamesText, toy, sampleOnePiece = null, samples = null, out = PAGES_DIST }) {
   let checked = { release: null };
   let games = null;
+  const sampleCopies = [];
+  const resolvedSamples = {};
   if (gamesText !== undefined) {
     if (releaseUrl !== undefined) throw new Error("give --release-url or --games, not both");
     const named = gameNames(gamesText);
     if (named.problem) throw new Error(named.problem);
     if (named.games.includes("toy") && (toy === undefined || toy === "")) throw new Error(`--games names toy: give --toy FOLDER, the toy game's folder. ${TOY_HOW}`);
     if (!named.games.includes("toy") && toy !== undefined) throw new Error("--toy is given, and --games does not name toy");
-    games = pickerGames(named.games);
+    const rawSamples = { ...(samples ?? {}) };
+    if (sampleOnePiece && !rawSamples["one-piece"]) {
+      rawSamples["one-piece"] = { file: sampleOnePiece };
+    }
+    for (const [gameId, entry] of Object.entries(rawSamples)) {
+      if (!entry || !entry.file) continue;
+      if (!named.games.includes(gameId)) throw new Error(`sample for ${gameId} is given, and --games does not name ${gameId}`);
+      if (!existsSync(entry.file)) throw new Error(`sample for ${gameId}: file not found (${entry.file})`);
+      const extMatch = /\.(webp|png|jpe?g|avif)$/i.exec(entry.file);
+      const slug = gameId.replace(/[^a-z0-9]/gi, "");
+      const destName = `sample-${slug}${extMatch ? extMatch[0].toLowerCase() : ".webp"}`;
+      sampleCopies.push({ src: entry.file, destName });
+      resolvedSamples[gameId] = {
+        path: destName,
+        ...(entry.label ? { label: entry.label } : {}),
+        ...(entry.thumbs ? { thumbs: entry.thumbs } : {}),
+      };
+    }
+    games = pickerGames(named.games, { samples: resolvedSamples });
     gamesPolicy(games);
   } else {
     checked = releaseAddress(releaseUrl);
@@ -371,5 +459,6 @@ export async function buildPages({ releaseUrl, games: gamesText, toy, out = PAGE
   if (named.size === 0) throw new Error("lib/worker.js names no ONNX Runtime file: the hosted build does not know which to copy");
   for (const name of [...named].sort()) copyFileSync(join(ortDist, name), join(out, "lib", name));
   if (games?.some((game) => game.id === "toy")) copyToy(toy, out);
+  for (const { src, destName } of sampleCopies) copyFileSync(src, join(out, destName));
   return { release: checked.release, games, files: siteFiles(out) };
 }

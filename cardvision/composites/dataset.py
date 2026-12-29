@@ -47,6 +47,45 @@ def read_labels(out_dir: str | Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
+class UnfinishedFolder(ValueError):
+    """A folder that is not a whole set of scenes written by ``make-composites``."""
+
+
+def finished_manifest(out_dir: str | Path) -> dict[str, Any]:
+    """The ``manifest.json`` of a folder ``make-composites`` finished writing.
+
+    The generator writes ``labels.jsonl`` scene by scene and the manifest last, with the labels'
+    SHA-256. A run that stopped early therefore leaves labels with no manifest, or (with
+    ``overwrite``) shorter labels than the manifest records. Raises ``UnfinishedFolder`` in both
+    cases, when the labels were changed after the run, and when the manifest is of another format
+    or format version, so that training never reads part of a set as if it were the whole of it.
+    """
+    out_dir = Path(out_dir)
+    labels_path, manifest_path = out_dir / LABELS_NAME, out_dir / MANIFEST_NAME
+    if not labels_path.is_file():
+        raise UnfinishedFolder(f"{out_dir}: no {LABELS_NAME}; this reads a folder written by cardvision make-composites")
+    if not manifest_path.is_file():
+        raise UnfinishedFolder(f"{out_dir}: no {MANIFEST_NAME}, which cardvision make-composites writes when it "
+                               "finishes; the run that wrote this folder did not finish. Generate the scenes again")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except ValueError:
+        manifest = None
+    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
+        raise UnfinishedFolder(f'{out_dir}: its {MANIFEST_NAME} does not have the format "{FORMAT}"')
+    if manifest.get("formatVersion") != FORMAT_VERSION:
+        raise UnfinishedFolder(f"{out_dir}: its {MANIFEST_NAME} has format version {manifest.get('formatVersion')!r}, "
+                               f"and this package reads version {FORMAT_VERSION}")
+    digest = hashlib.sha256()
+    with open(labels_path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    if digest.hexdigest() != manifest.get("labelsSha256"):
+        raise UnfinishedFolder(f"{out_dir}: {LABELS_NAME} is not the file the generator finished writing: its SHA-256 "
+                               f"differs from the one {MANIFEST_NAME} records. Generate the scenes again")
+    return manifest
+
+
 def _scene_line(pool: CardPool, out_dir: Path, split: str, index: int, seed: int, settings: S.Settings,
                 card_aspect: float) -> str:
     record, jpeg = S.build_scene(pool, split, index, seed, settings, card_aspect)
@@ -57,6 +96,33 @@ def _scene_line(pool: CardPool, out_dir: Path, split: str, index: int, seed: int
 def _start_worker(catalog, art_dir, textures_dir, split, kinds, settings, seed, out_dir, card_aspect) -> None:
     _worker.update(pool=CardPool(catalog, art_dir, textures_dir, split, kinds), split=split, settings=settings,
                    seed=seed, out_dir=Path(out_dir), card_aspect=card_aspect)
+
+
+class WorkerLost(RuntimeError):
+    """A worker process ended while scenes were still to come (killed, or out of memory)."""
+
+
+WORKER_POLL_SECONDS = 5.0  # how long to wait for a chunk before checking that the workers are alive
+
+
+def _results(processes, chunks: list[list[int]]):
+    """The workers' answers for ``chunks``, in order. ``Pool.imap`` waits forever for the chunk
+    a killed worker was holding; this checks on the workers whenever an answer is slow and
+    raises ``WorkerLost`` if one has gone."""
+    import multiprocessing
+
+    # The pool's own processes where the pool lets us see them, else every child of this process.
+    workers = list(getattr(processes, "_pool", None) or multiprocessing.active_children())
+    results = processes.imap(_work, chunks)
+    for _ in chunks:
+        while True:
+            try:
+                yield results.next(timeout=WORKER_POLL_SECONDS)
+                break
+            except multiprocessing.TimeoutError:
+                if not all(worker.is_alive() for worker in workers):
+                    raise WorkerLost("a worker process ended before it finished its scenes (it may have been killed or "
+                                     "run out of memory); try fewer --workers, then run the command again") from None
 
 
 def _work(indices: list[int]) -> list[str]:
@@ -189,6 +255,9 @@ def generate(catalog: Catalog, art_dir: str | Path, out_dir: str | Path, n: int,
         raise FileExistsError(f"{out_dir} already holds generated scenes (pass overwrite to replace them)")
     pool = CardPool(catalog, art_dir, textures_dir, split, kinds)
     background = S.background_mode(settings, pool)  # also refuses a scan mode with no scans
+    # The manifest is written last; until then, none may sit beside the new labels, so a run that
+    # stops early leaves a folder that readers refuse (``finished_manifest``).
+    manifest_path.unlink(missing_ok=True)
     (out_dir / "images").mkdir(parents=True, exist_ok=True)
 
     chunks = [list(range(lo, min(lo + CHUNK, n))) for lo in range(0, n, CHUNK)]
@@ -215,7 +284,7 @@ def generate(catalog: Catalog, art_dir: str | Path, out_dir: str | Path, n: int,
             start = (catalog, str(art_dir), None if textures_dir is None else str(textures_dir), split, kinds,
                      settings, seed, str(out_dir), card_aspect)
             with multiprocessing.get_context("spawn").Pool(workers, _start_worker, start) as processes:
-                for lines in processes.imap(_work, chunks):
+                for lines in _results(processes, chunks):
                     keep(lines, handle)
 
     resolved = settings.to_json()
