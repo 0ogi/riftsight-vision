@@ -33,9 +33,6 @@ export const REDIRECT_HOSTS: ReadonlySet<string> = new Set([
 
 const CHUNK_MANIFEST_PATH = "/_chunks/manifest.json";
 
-const DEMO_V020_HF_FOLDER =
-  "https://huggingface.co/ryangdev/tabletopcv-demo-v020/resolve/12628bdd2afaabbb43f75ffc53c80ad9a2af3928/";
-
 /** Return the canonical 301 Location URL if `url` hits a secondary alias hostname, else `null`. */
 export function redirectTarget(url: URL): string | null {
   const host = url.hostname.toLowerCase();
@@ -43,23 +40,16 @@ export function redirectTarget(url: URL): string | null {
   return `https://${CANONICAL_HOST}${url.pathname}${url.search}`;
 }
 
+/** Return the 301 Location URL for legacy `/demo` and `/demo/*` routes, preserving query strings. */
+export function demoRedirectTarget(url: URL): string | null {
+  if (url.pathname === "/demo" || url.pathname.startsWith("/demo/")) {
+    return `/studio/${url.search}`;
+  }
+  return null;
+}
+
 /** Route-scoped Content-Security-Policy header for `pathname`. */
 export function cspForPath(pathname: string): string {
-  if (pathname === "/demo" || pathname.startsWith("/demo/")) {
-    return [
-      "default-src 'none'",
-      "script-src 'self' 'wasm-unsafe-eval'",
-      "worker-src 'self' blob:",
-      `connect-src 'self' ${DEMO_V020_HF_FOLDER} https://*.hf.co`,
-      "img-src 'self' blob: data:",
-      "media-src 'self' blob:",
-      "style-src 'self'",
-      "font-src 'self'",
-      "base-uri 'none'",
-      "form-action 'none'",
-      "frame-ancestors 'none'",
-    ].join("; ");
-  }
   if (pathname === "/inspect" || pathname.startsWith("/inspect/")) {
     return [
       "default-src 'none'",
@@ -81,7 +71,7 @@ export function cspForPath(pathname: string): string {
       "script-src 'self' 'wasm-unsafe-eval'",
       "worker-src 'self' blob:",
       "connect-src 'self' https://huggingface.co/ https://*.hf.co https://api.scryfall.com",
-      "img-src 'self' blob: data:",
+      "img-src 'self' blob: data: https://assets.riftsight.gg https://cards.scryfall.io https://assets.tcgdex.net https://cards.lorcast.io",
       "media-src 'self' blob:",
       "style-src 'self'",
       "font-src 'self'",
@@ -150,7 +140,6 @@ function withSecurityHeaders(response: Response, pathname: string): Response {
     headers.set("Cache-Control", "public, max-age=300");
   } else if (
     pathname.startsWith("/lib/") ||
-    pathname.startsWith("/demo/lib/") ||
     pathname.startsWith("/media/") ||
     pathname.endsWith(".wasm")
   ) {
@@ -233,12 +222,29 @@ export async function handleRequest(
   const url = new URL(request.url);
 
   // 1. Canonical 301 redirect from www.tabletop.cv / tabletopcv.com / www.tabletopcv.com
+  //    (collapsing legacy /demo* paths into a single hop to https://tabletop.cv/studio/).
   const target = redirectTarget(url);
   if (target !== null) {
+    const targetUrl = new URL(target);
+    const collapsedDemo = demoRedirectTarget(targetUrl);
+    const location = collapsedDemo ? `https://${CANONICAL_HOST}${collapsedDemo}` : target;
     return new Response(null, {
       status: 301,
       headers: {
-        Location: target,
+        Location: location,
+        "Cache-Control": "public, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  // 1b. Redirect legacy /demo and /demo/* routes to the unified /studio/ workbench.
+  const demoTarget = demoRedirectTarget(url);
+  if (demoTarget !== null) {
+    return new Response(null, {
+      status: 301,
+      headers: {
+        Location: demoTarget,
         "Cache-Control": "public, max-age=3600",
         "X-Content-Type-Options": "nosniff",
       },
